@@ -33,6 +33,9 @@ class ComfyStatus:
     running_ids: list[str] = field(default_factory=list)
     error: str = ""
     checked_at: float = 0.0
+    # 只有两个队列字段和必要 item 结构全部校验通过后才为真。
+    # authorized 只表示管理鉴权成功；queue_known 才表示忙闲事实可用。
+    queue_known: bool = False
 
     @property
     def busy(self) -> bool:
@@ -41,7 +44,8 @@ class ComfyStatus:
     @property
     def idle_and_known(self) -> bool:
         """确实空闲（而不是"探测失败所以看起来空闲"）。"""
-        return self.reachable and self.authorized and not self.busy
+        return (self.reachable and self.authorized
+                and self.queue_known and not self.busy)
 
     def to_json(self) -> dict:
         return {
@@ -49,6 +53,7 @@ class ComfyStatus:
             "authorized": self.authorized,
             "running": self.running,
             "pending": self.pending,
+            "queue_known": self.queue_known,
             "running_ids": self.running_ids[:5],
             "busy": self.busy,
             "error": self.error,
@@ -89,17 +94,38 @@ class ComfyBackend:
                 f"{self.base}/queue", headers=self._admin_headers(), timeout=self.timeout)
             st.reachable = True
             self._check_auth(resp)
+            # 鉴权成功是独立事实；但它绝不等于队列忙闲已知。
+            st.authorized = True
             resp.raise_for_status()
             data = resp.json()
-            running = data.get("queue_running") or []
-            pending = data.get("queue_pending") or []
-            st.authorized = True
+            if not isinstance(data, dict):
+                raise ValueError(f"/queue 顶层不是 object: {type(data).__name__}")
+            if "queue_running" not in data or "queue_pending" not in data:
+                raise ValueError("/queue 缺少 queue_running 或 queue_pending 字段")
+            running = data["queue_running"]
+            pending = data["queue_pending"]
+            if not isinstance(running, list):
+                raise ValueError(
+                    f"queue_running 必须是 list，收到 {type(running).__name__}")
+            if not isinstance(pending, list):
+                raise ValueError(
+                    f"queue_pending 必须是 list，收到 {type(pending).__name__}")
+            for label, queue in (("queue_running", running),
+                                 ("queue_pending", pending)):
+                for index, item in enumerate(queue):
+                    # Comfy 实测队列项：[number, prompt_id, prompt, extra_data, outputs]
+                    # 只发布能确认的最小结构；不猜、不把坏项当空闲。
+                    if not isinstance(item, (list, tuple)) or len(item) < 2:
+                        raise ValueError(f"{label}[{index}] 不是合法队列项")
+                    if not isinstance(item[1], str) or not item[1]:
+                        raise ValueError(f"{label}[{index}] prompt id 非法")
+            # 到这里才同时发布 running/pending/queue_known。
             st.running = len(running)
             st.pending = len(pending)
-            # 队列项结构（实测）：[number, prompt_id, prompt, extra_data, outputs]
+            st.queue_known = True
             st.running_ids = [
                 item[1] for item in running
-                if isinstance(item, (list, tuple)) and len(item) > 1 and isinstance(item[1], str)
+                if isinstance(item[1], str)
             ]
         except ComfyAuthError as exc:
             st.authorized = False
@@ -107,6 +133,8 @@ class ComfyBackend:
         except httpx.HTTPError as exc:
             st.error = f"{type(exc).__name__}: {exc}"
         except Exception as exc:  # noqa: BLE001
+            # 200 + 坏 shape 也走这里：保留 authorized 事实，但 queue_known=False，
+            # 默认 0 计数不是“已知空闲”。
             st.error = f"{type(exc).__name__}: {exc}"
         return st
 

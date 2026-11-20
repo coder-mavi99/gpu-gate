@@ -26,12 +26,13 @@ from .backends.comfy import ComfyBackend
 from .backends.llama import LlamaBackend
 from .config import Config, get_config
 from .docker_mgr import DockerManager
+from .model_routes import ModelRegistry
 from .gpu import GpuMonitor
 from .proxy.comfy_proxy import build_comfy_router
 from .proxy.llama_proxy import build_llama_router
 from .recipes import RecipeStore
 from .scheduler import Scheduler
-from .state import Lease
+from .state import Lease, State
 from .status import build_status_router
 
 log = logging.getLogger("gpu-gate")
@@ -42,7 +43,6 @@ class Gate:
         self.cfg = cfg
         self.lease = Lease()
         self.lease.set_grace_sec(cfg.comfy_grace_sec)
-        self.lease.active_recipe = cfg.default_recipe
 
         self.recipes = RecipeStore(cfg.recipes_dir, default_network=cfg.docker_network)
         self.docker = DockerManager(cfg.managed_label)
@@ -78,16 +78,27 @@ class Gate:
             log.info("孤儿回收: %s", note)
 
         await self.sched.refresh()
+        # recipes 目录/注册表可能在 Gate 构造后才就绪；启动时重载一次。
+        self.sched.registry = ModelRegistry.load_safe(self.cfg, self.recipes)
         names = self.recipes.list_names()
         log.info("已加载配方: %s", ", ".join(names) if names else "(空)")
-        if self.cfg.default_recipe not in names:
-            log.warning("默认配方 %r 不在配方目录中，还卡时会失败",
-                        self.cfg.default_recipe)
+        if not self.sched.registry.ok:
+            log.error("模型路由注册表不可用: %s", self.sched.registry.error)
+        default_recipe = self.sched.startup_recipe()
+        if default_recipe not in names:
+            log.warning("启动默认配方 %r 不在配方目录中，还卡时会失败",
+                        default_recipe)
 
-        if self.cfg.autostart_llama and not self.sched.probe.llama_container_running:
-            log.info("自动拉起 llama（配方 %s）…", self.cfg.default_recipe)
-            ok, msg = await self.sched._start_llama()
-            log.info("拉起结果: %s", msg) if ok else log.error("拉起失败: %s", msg)
+        # 以实际容器 label / 探测 alias 恢复 active_recipe，绝不盲认 default_recipe。
+        recovered = await self.sched.recover_active_recipe()
+        log.info("启动恢复 active_recipe=%r", recovered)
+
+        if (self.cfg.autostart_llama and self.sched.registry.ok
+                and not self.sched.probe.llama_container_running):
+            # 走统一 _autostart 守卫：Comfy 真任务/鉴权失败/探测未知时不得
+            # 启动竞争模型；它会在锁内重新探测并记录失败。
+            log.info("自动拉起 llama（启动默认配方 %s）…", default_recipe)
+            await self.sched._autostart()
 
         self._loop_task = asyncio.create_task(self.sched.run_forever(self.stop_event))
         log.info("调度循环已启动")

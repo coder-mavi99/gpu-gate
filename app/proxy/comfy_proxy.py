@@ -80,6 +80,7 @@ def build_comfy_router(get_sched) -> APIRouter:
         # 先 drain 请求体：流式响应前不读 body 会触发 TCP RST 丢尾部
         body = await request.body()
 
+        reserved = False
         if path in SUBMIT_PATHS and request.method == "POST":
             ok, msg = await _ensure_comfy_owns_gpu(sched)
             if not ok:
@@ -91,12 +92,29 @@ def build_comfy_router(get_sched) -> APIRouter:
                         "message": f"GPU 尚未就绪: {msg}",
                         "details": "运行中的任务不会被打断，请稍后重试提交"}},
                 )
+            # 原子 reservation 必须覆盖「切卡成功 → 上游 /prompt 返回」的窗口：
+            # 与 switch_to_llama 共用切换锁；若 return 已先进入还卡，本次提交
+            # 必须失败，不能在上游提交后才发现 GPU 已被收回。
+            if not await sched.try_reserve_comfy():
+                return JSONResponse(
+                    status_code=503,
+                    headers={"Retry-After": "30",
+                             "X-Gpu-Gate-State": sched.lease.state.value},
+                    content={"error": {
+                        "type": "gpu_gate_busy",
+                        "message": "GPU 所有权正在变化，Comfy 提交未登记，请重试"}},
+                )
+            reserved = True
             sched.lease.last_comfy_activity = asyncio.get_running_loop().time()
 
-        # GET 与大响应走流式，避免 /object_info(1.5MB)、图片视频全量进内存
-        if request.method in ("GET", "HEAD"):
-            return await _proxy_stream(request, sched, body)
-        return await _proxy_plain(request, sched, body)
+        try:
+            # GET 与大响应走流式，避免 /object_info(1.5MB)、图片视频全量进内存
+            if request.method in ("GET", "HEAD"):
+                return await _proxy_stream(request, sched, body)
+            return await _proxy_plain(request, sched, body)
+        finally:
+            if reserved:
+                sched.release_comfy()
 
     return router
 
@@ -112,28 +130,35 @@ async def _ensure_comfy_owns_gpu(sched: Scheduler) -> tuple[bool, str]:
     if sched.lease.comfy_owns_gpu:
         return True, "comfy 已持卡"
 
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + sched.cfg.comfy_acquire_timeout_sec
-    while loop.time() < deadline:
-        if sched.lease.comfy_owns_gpu:
-            return True, "comfy 已持卡"
-        if sched.lease.is_switching:
+    # 从 Comfy 开始等待起就登记，新的 LLM 请求让行；否则长回答期间 LLM
+    # 一个接一个会让 Comfy 永远排不上队（饿死）。
+    sched._comfy_waiters += 1
+    try:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + sched.cfg.comfy_acquire_timeout_sec
+        while loop.time() < deadline:
+            if sched.lease.comfy_owns_gpu:
+                return True, "comfy 已持卡"
+            if sched.lease.is_switching:
+                await asyncio.sleep(1.0)
+                await sched.refresh()
+                continue
+            llama = sched.probe.llama
+            if llama and (llama.inferring or not llama.busy_known):
+                # 推理中不能打断；忙闲未知也不能拆。等这一轮结束/探测恢复。
+                await asyncio.sleep(1.0)
+                await sched.refresh()
+                continue
+            ok, msg = await sched.switch_to_comfy("comfy 提交任务")
+            if ok:
+                # 切换完成即 reservation 转为 COMFY_BUSY；转发前 LLM 不会再抢到卡。
+                return True, msg
             await asyncio.sleep(1.0)
             await sched.refresh()
-            continue
-        llama = sched.probe.llama
-        if llama and llama.inferring:
-            # 不打断正在进行的推理，等这一轮结束
-            await asyncio.sleep(1.0)
-            await sched.refresh()
-            continue
-        ok, msg = await sched.switch_to_comfy("comfy 提交任务")
-        if ok:
-            return True, msg
-        await asyncio.sleep(1.0)
-        await sched.refresh()
-    return False, (f"{sched.cfg.comfy_acquire_timeout_sec}s 内未能取得 GPU"
-                   f"（{sched._busy_reason()}）")
+        return False, (f"{sched.cfg.comfy_acquire_timeout_sec}s 内未能取得 GPU"
+                       f"（{sched._busy_reason()}）")
+    finally:
+        sched._comfy_waiters -= 1
 
 
 def _upstream_error(exc: Exception) -> JSONResponse:

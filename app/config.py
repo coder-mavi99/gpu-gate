@@ -97,6 +97,9 @@ class Config:
     # LLM 等卡上限（Comfy 处于宽限期空转时）：还卡只需 45-120s（含 27B 冷加载 30-90s），
     # 等一下就有本地模型，比走云端划算 → 长超时。
     llm_wait_grace_sec: int = field(default_factory=lambda: _int("LLM_WAIT_GRACE_SEC", 120, 1))
+    # LLM 单 slot 排队上限：前面有长 SSE 时后来的请求不能无限等。
+    llm_queue_timeout_sec: int = field(
+        default_factory=lambda: _int("LLM_QUEUE_TIMEOUT_SEC", 300, 1))
     comfy_unload_window_sec: int = field(
         default_factory=lambda: _int("COMFY_UNLOAD_WINDOW_SEC", 20, MIN_UNLOAD_WINDOW_SEC))
     llama_load_timeout_sec: int = field(default_factory=lambda: _int("LLAMA_LOAD_TIMEOUT_SEC", 300, 30))
@@ -123,6 +126,8 @@ class Config:
 
     # ---- 路径 ----
     recipes_dir: str = field(default_factory=lambda: _str("RECIPES_DIR", "/data/recipes"))
+    # 模型路由注册表；留空时默认取 recipes_dir 的父目录/model_routes.json。
+    model_routes_file: str = field(default_factory=lambda: _str("MODEL_ROUTES_FILE", ""))
     state_file: str = field(default_factory=lambda: _str("STATE_FILE", "/data/state.json"))
 
     def validate(self) -> list[str]:

@@ -10,6 +10,8 @@ Starlette 的 Response.raw_headers 接受 list[tuple[bytes, bytes]]，
 """
 from __future__ import annotations
 
+from typing import Awaitable, Callable
+
 from starlette.responses import Response, StreamingResponse
 
 
@@ -28,12 +30,32 @@ def raw_response(
     return resp
 
 
+class _ClosingStreamingResponse(StreamingResponse):
+    """在 ASGI 生命周期 finally 关闭上游，即使 headers 前就断连。"""
+
+    def __init__(self, body_iter, status_code: int,
+                 headers: list[tuple[str, str]],
+                 on_close: Callable[[], Awaitable[None]]) -> None:
+        super().__init__(body_iter, status_code=status_code)
+        self._on_close = on_close
+        self.raw_headers = _encode(headers)
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self._on_close()
+
+
 def raw_streaming_response(
     body_iter,
     status_code: int,
     headers: list[tuple[str, str]],
+    on_close: Callable[[], Awaitable[None]] | None = None,
 ) -> StreamingResponse:
-    """流式响应，保留重复 header。"""
+    """流式响应，保留重复 header；可选在完整生命周期后关闭上游。"""
+    if on_close is not None:
+        return _ClosingStreamingResponse(body_iter, status_code, headers, on_close)
     resp = StreamingResponse(body_iter, status_code=status_code)
     resp.raw_headers = _encode(headers)
     return resp

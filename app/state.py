@@ -24,6 +24,7 @@ from typing import Callable
 
 class State(str, Enum):
     LLAMA_HOME = "LLAMA_HOME"
+    SWITCHING_MODEL = "SWITCHING_MODEL"
     SWITCH_TO_COMFY = "SWITCH_TO_COMFY"
     COMFY_BUSY = "COMFY_BUSY"
     COMFY_GRACE = "COMFY_GRACE"
@@ -33,7 +34,8 @@ class State(str, Enum):
 
 # 合法迁移表：任何表外迁移都是 bug，直接抛异常暴露出来
 _ALLOWED: dict[State, set[State]] = {
-    State.LLAMA_HOME: {State.SWITCH_TO_COMFY, State.FAULT},
+    State.LLAMA_HOME: {State.SWITCH_TO_COMFY, State.SWITCHING_MODEL, State.FAULT},
+    State.SWITCHING_MODEL: {State.LLAMA_HOME, State.FAULT},
     State.SWITCH_TO_COMFY: {State.COMFY_BUSY, State.LLAMA_HOME, State.FAULT},
     State.COMFY_BUSY: {State.COMFY_GRACE, State.SWITCH_TO_LLAMA, State.FAULT},
     State.COMFY_GRACE: {State.COMFY_BUSY, State.SWITCH_TO_LLAMA, State.FAULT},
@@ -41,7 +43,7 @@ _ALLOWED: dict[State, set[State]] = {
     State.FAULT: {State.LLAMA_HOME, State.SWITCH_TO_COMFY, State.SWITCH_TO_LLAMA},
 }
 
-SWITCHING = {State.SWITCH_TO_COMFY, State.SWITCH_TO_LLAMA}
+SWITCHING = {State.SWITCHING_MODEL, State.SWITCH_TO_COMFY, State.SWITCH_TO_LLAMA}
 COMFY_OWNS = {State.COMFY_BUSY, State.COMFY_GRACE}
 
 

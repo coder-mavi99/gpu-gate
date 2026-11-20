@@ -189,6 +189,159 @@ def parse_recipe(name: str, command: str, default_network: str = "") -> Recipe:
     if not rec.alias:
         rec.alias = name
 
+    # 保存前就拒绝重复冲突身份；不是只在受保护编辑 API 里补一条。
+    _identity_values(rec)
+    return rec
+
+
+_MODEL_OPTS = ("-m", "--model")
+_MODEL_ID_OPTS = ("--model-id",)
+_ALIAS_OPTS = ("--alias",)
+_ENGINE_OPTS = ("--engine",)
+_CONFIG_OPTS = ("--config",)
+_SLEEP_OPT = "--sleep-idle-seconds"
+
+
+class RecipeIdentityError(RecipeError):
+    """受保护配方的有效身份被原地修改。"""
+
+
+def _option_values(args: list[str], names: tuple[str, ...],
+                   label: str) -> list[str]:
+    """收集同一选项的显式值；缺失值当场拒绝。"""
+    values: list[str] = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        matched: str | None = None
+        inline: str | None = None
+        for name in names:
+            if arg == name:
+                matched = name
+                break
+            if arg.startswith(name + "="):
+                matched = name
+                inline = arg.split("=", 1)[1]
+                break
+        if matched is None:
+            i += 1
+            continue
+        if inline is None:
+            if i + 1 >= len(args):
+                raise RecipeError(f"身份选项 {matched} 缺少值")
+            inline = args[i + 1]
+            i += 2
+        else:
+            i += 1
+        if inline == "":
+            raise RecipeError(f"身份选项 {matched} 的值为空")
+        values.append(inline)
+    return values
+
+
+def _has_option(args: list[str], names: tuple[str, ...]) -> bool:
+    return any(arg == name or arg.startswith(name + "=")
+               for arg in args for name in names)
+
+
+def _single_identity_values(args: list[str], names: tuple[str, ...],
+                            label: str) -> tuple[str, ...]:
+    """同值重复允许；不同值不能靠“取最后一个”掩盖歧义。"""
+    values = _option_values(args, names, label)
+    if len(set(values)) > 1:
+        raise RecipeError(
+            f"重复且冲突的{label}参数: {values!r}；"
+            "不允许用后出现的值覆盖前一个身份")
+    return tuple(sorted(set(values)))
+
+
+def _engine_identity(rec: "Recipe") -> dict[str, tuple[str, ...]]:
+    """只识别实际支持的 llama / NInfer / Strata 三种入口形态。
+
+    - llama: -m/--model 模型 flag；
+    - NInfer: 引擎首位 .ninfer artifact，配套 --model-id；
+    - Strata: 引擎首位启动脚本，--engine strata，--config 引用。
+
+    不做“所有非选项后缀”的泛化猜测，也不把未知引擎的 --config 扩成新语义。
+    """
+    args = rec.engine_args
+    engine_values = _single_identity_values(args, _ENGINE_OPTS, "engine")
+    is_strata = any(value.strip().lower() == "strata"
+                    for value in engine_values)
+    configs: tuple[str, ...] = ()
+    script = ""
+    if is_strata:
+        # 正式 Strata 形态的首位就是启动脚本；不是任意后置 positional。
+        if args and not args[0].startswith("-"):
+            script = args[0]
+        configs = _single_identity_values(args, _CONFIG_OPTS, "config")
+    return {
+        "strata_script": (script,) if script else (),
+        "strata_engines": engine_values if is_strata else (),
+        "strata_configs": configs,
+    }
+
+
+def _identity_values(rec: "Recipe") -> dict[str, tuple[str, ...]]:
+    """结构化有效身份；重复但相同的值允许，冲突值直接拒绝。"""
+    model_flags = _option_values(rec.engine_args, _MODEL_OPTS, "model")
+    first = (rec.engine_args[0]
+             if rec.engine_args and not rec.engine_args[0].startswith("-")
+             else "")
+    engine = _engine_identity(rec)
+
+    # NInfer 的实际形式是“首位 .ninfer artifact + --model-id”。只认首位，
+    # 不再把所有非选项的 .ninfer 都当模型。
+    positional: list[str] = []
+    if (not engine["strata_engines"] and not model_flags
+            and first.lower().endswith(".ninfer")):
+        positional.append(first)
+
+    model_sources = model_flags + positional
+    model_ids = _single_identity_values(
+        rec.engine_args, _MODEL_ID_OPTS, "model-id")
+    aliases = _single_identity_values(
+        rec.engine_args, _ALIAS_OPTS, "alias")
+    if len(set(model_sources)) > 1:
+        raise RecipeError(
+            f"重复且冲突的模型权重参数: {model_sources!r}；"
+            "不允许用后出现的值覆盖前一个身份")
+
+    mounts: list[str] = list(rec.volumes)
+    args = list(rec.extra_docker_args)
+    i = 0
+    while i < len(args):
+        if args[i] in ("--mount", "--volume", "-v") and i + 1 < len(args):
+            mounts.append(args[i + 1])
+            i += 2
+        else:
+            i += 1
+    return {
+        "models": tuple(sorted(set(model_sources))),
+        "model_ids": model_ids,
+        "aliases": aliases,
+        "mounts": tuple(sorted(set(mounts))),
+        **engine,
+    }
+
+
+def effective_identity(rec: "Recipe") -> tuple:
+    """受保护配方不可原地变化的有效身份（不包含可调性能参数）。"""
+    vals = _identity_values(rec)
+    return (rec.image, rec.entrypoint or "", rec.container_name,
+            vals["models"], vals["model_ids"], vals["aliases"], vals["mounts"],
+            vals["strata_script"], vals["strata_engines"], vals["strata_configs"])
+
+
+def merge_previous_metadata(rec: "Recipe", previous: "Recipe") -> "Recipe":
+    """把命令外元数据合并到新解析结果；显式 alias 不被旧值覆盖。"""
+    rec.health_path = previous.health_path
+    rec.busy_probe = previous.busy_probe
+    if not _has_option(rec.engine_args, _ALIAS_OPTS):
+        rec.alias = previous.alias
+    # 显式 sleep 选项属于命令派生能力；未出现时保留已选元数据。
+    if not _has_option(rec.engine_args, (_SLEEP_OPT,)):
+        rec.supports_sleep = previous.supports_sleep
     return rec
 
 
@@ -261,8 +414,20 @@ class RecipeStore:
                 continue
         return out
 
-    def save(self, name: str, command: str) -> Recipe:
+    def save(self, name: str, command: str,
+             previous: Recipe | None = None,
+             protected: bool = False) -> Recipe:
+        """唯一的保存事务：解析一次 → 身份校验 → 合并元数据 → 原子替换。"""
         rec = parse_recipe(name, command, self.default_network)  # 先校验
+        if previous is not None:
+            if protected and effective_identity(rec) != effective_identity(previous):
+                raise RecipeIdentityError(
+                    f"配方 {name!r} 正在使用或被模型注册表引用，"
+                    "不能原地修改 alias/镜像/entrypoint/容器名/"
+                    "模型权重（-m/--model、NInfer 位置 .ninfer、"
+                    "Strata 启动脚本/engine/--config、--model-id）/mount 源；"
+                    "请新建配方后再切换")
+            rec = merge_previous_metadata(rec, previous)
         path = self._path(name)
         tmp = f"{path}.{uuid.uuid4().hex}.tmp"
         with open(tmp, "w", encoding="utf-8") as fh:

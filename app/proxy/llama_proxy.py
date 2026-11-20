@@ -16,13 +16,19 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 
 import httpx
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse
 
-from ..scheduler import GpuBusy, Scheduler
+from ..model_routes import (
+    InvalidModelError, ModelRoute, ModelRouteError, ReasoningError,
+    UnknownModelError, registry_error_payload,
+)
+from ..reasoning import apply_reasoning, reasoning_applied
+from ..scheduler import GpuBusy, ModelUnavailable, Scheduler
 from .core import forward_request_headers, response_headers, upstream_url
 from .responses import raw_response, raw_streaming_response
 
@@ -33,9 +39,78 @@ SAFE_PATHS = {"/health", "/props", "/models", "/v1/models", "/metrics", "/slots"
 # 需要 GPU 的推理端点
 INFERENCE_PREFIXES = (
     "/v1/chat/completions", "/v1/completions", "/v1/embeddings",
-    "/v1/messages", "/completion", "/completions", "/infill",
+    "/v1/messages", "/v1/responses", "/completion", "/completions", "/infill",
     "/embedding", "/embeddings", "/rerank", "/v1/rerank", "/apply-template",
+    "/tokenize", "/detokenize",
 )
+
+
+logger = logging.getLogger(__name__)
+
+
+class _OwnedResponseStream(httpx.AsyncByteStream):
+    """拥有 HTTPX 底层 byte stream 的唯一物理关闭任务。
+
+    HTTPX 在 aiter_raw()/aread() 自然结束时会自行调用 Response.aclose()：
+    它先置 is_closed=True，再 await stream.aclose()。若在 await 期间请求被
+    cancel，Response 已经被标记 closed，后续 resp.aclose() 是 no-op，物理
+    stream 永远没关。因此必须在第一次读取前把 stream 换成这个 owner：
+
+    - owner 创建唯一的 inner.aclose task；
+    - 调用者取消只取消 waiter，不取消 close task；
+    - 只有 task 真正完成才发布 closed；抛出的 close 异常保留可诊断；
+    - 完成物理关闭后，如果 waiter 被取消过，重抛 CancelledError。
+    """
+
+    def __init__(self, inner) -> None:
+        self._inner = inner
+        self._task: asyncio.Task | None = None
+        self._closed = False
+        self._error: BaseException | None = None
+
+    def __aiter__(self):
+        return self._inner.__aiter__()
+
+    def _ensure_task(self) -> asyncio.Task:
+        if self._task is None:
+            self._task = asyncio.create_task(self._close_inner())
+        return self._task
+
+    async def _close_inner(self) -> None:
+        try:
+            await self._inner.aclose()
+        except BaseException as exc:
+            self._error = exc
+            logger.warning("上游物理 stream 关闭失败: %s: %s",
+                           type(exc).__name__, exc)
+            raise
+        else:
+            self._closed = True
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        task = self._ensure_task()
+        cancelled = False
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                # 只取消当前 waiter；close task 必须活到物理关闭完成。
+                cancelled = True
+                continue
+            except BaseException:
+                break
+        try:
+            exc = task.exception()
+        except asyncio.CancelledError:
+            exc = asyncio.CancelledError("上游物理 stream close task 被取消")
+        if exc is not None:
+            self._error = exc
+            raise exc
+        self._closed = True
+        if cancelled:
+            raise asyncio.CancelledError
 
 
 def build_llama_router(get_sched) -> APIRouter:
@@ -61,30 +136,82 @@ def build_llama_router(get_sched) -> APIRouter:
             },
         )
 
-    def unavailable(msg: str, state: str) -> JSONResponse:
+    def unavailable(msg: str, state: str,
+                    extra: dict[str, str] | None = None) -> JSONResponse:
+        headers = {"Retry-After": "30", "X-Gpu-Gate-State": state}
+        if extra:
+            headers.update(extra)
         return JSONResponse(
             status_code=503,
-            headers={"Retry-After": "30", "X-Gpu-Gate-State": state},
+            headers=headers,
             content={"error": {"message": msg, "type": "server_error",
                                "code": "llama_unavailable"}},
         )
 
-    async def _proxy_plain(request: Request, sched: Scheduler, body: bytes) -> Response:
+    def _error_response(
+        sched: Scheduler, status_code: int, message: str, code: str, *,
+        param: str | None = None, error_type: str = "invalid_request_error",
+        extra_headers: dict[str, str] | None = None,
+    ) -> JSONResponse:
+        headers = {"X-Gpu-Gate-State": sched.lease.state.value}
+        if extra_headers:
+            headers.update(extra_headers)
+        return JSONResponse(
+            status_code=status_code,
+            headers=headers,
+            content={"error": {
+                "message": message,
+                "type": error_type,
+                "code": code,
+                "param": param,
+            }},
+        )
+
+    def _merge_gate_headers(
+        base: list[tuple[str, str]], extra: dict[str, str]
+    ) -> list[tuple[str, str]]:
+        keys = {k.lower() for k in extra}
+        return [(k, v) for k, v in base if k.lower() not in keys] + list(extra.items())
+
+    async def _proxy_plain(
+        request: Request, sched: Scheduler, body: bytes,
+        extra_headers: dict[str, str] | None = None,
+    ) -> Response:
         url = upstream_url(sched.cfg.llama_upstream, request)
         headers = forward_request_headers(request, sched.cfg.llama_upstream)
         assert sched.client is not None
+        client = sched.client
+        req = client.build_request(
+            request.method, url, headers=headers, content=body,
+            timeout=httpx.Timeout(connect=10.0, read=1800.0, write=60.0, pool=10.0),
+        )
         try:
-            resp = await sched.client.request(
-                request.method, url, headers=headers, content=body,
-                timeout=httpx.Timeout(connect=10.0, read=1800.0, write=60.0, pool=10.0),
-            )
+            # 即使客户端请求是非流式，HTTPX 也会在 aread 自然结束时自行
+            # aclose；必须在读取前安装物理 stream owner，否则取消 aread
+            # 的隐式关闭会让 pin/slot 先于物理关闭释放。
+            resp = await client.send(req, stream=True)
         except httpx.HTTPError as exc:
             return unavailable(f"llama 上游不可达: {type(exc).__name__}: {exc}",
-                               sched.lease.state.value)
+                               sched.lease.state.value, extra_headers)
+        owned = _OwnedResponseStream(resp.stream)
+        resp.stream = owned
+        try:
+            content = await resp.aread()
+        except httpx.HTTPError as exc:
+            return unavailable(f"llama 上游读取失败: {type(exc).__name__}: {exc}",
+                               sched.lease.state.value, extra_headers)
+        finally:
+            await owned.aclose()
         # 用 raw_response 保留重复 header（dict() 会把多个 Set-Cookie 压成一个）
-        return raw_response(resp.content, resp.status_code, response_headers(resp))
+        hdrs = response_headers(resp)
+        if extra_headers:
+            hdrs = _merge_gate_headers(hdrs, extra_headers)
+        return raw_response(content, resp.status_code, hdrs)
 
-    async def _proxy_stream(request: Request, sched: Scheduler, body: bytes) -> Response:
+    async def _proxy_stream(
+        request: Request, sched: Scheduler, body: bytes,
+        extra_headers: dict[str, str] | None = None,
+    ) -> Response:
         """流式转发。body 已在调用前 drain（防 TCP RST 丢尾部）。"""
         url = upstream_url(sched.cfg.llama_upstream, request)
         headers = forward_request_headers(request, sched.cfg.llama_upstream)
@@ -99,12 +226,32 @@ def build_llama_router(get_sched) -> APIRouter:
             resp = await client.send(req, stream=True)
         except httpx.HTTPError as exc:
             return unavailable(f"llama 上游不可达: {type(exc).__name__}: {exc}",
-                               sched.lease.state.value)
+                               sched.lease.state.value, extra_headers)
+
+        # 在读取第一个字节前建立物理 stream owner；HTTPX 自然结束时的内部
+        # aclose 和下面显式 finally 都必须经过它，不能再以 resp.is_closed
+        # 或“已调用过 aclose”当物理完成证据。
+        owned = _OwnedResponseStream(resp.stream)
+        resp.stream = owned
+
+        async def close_upstream_once() -> None:
+            """所有路径共用的幂等关闭；只有物理 inner close 完成才返回/释放 pin。
+
+            owner 自己保证跨取消存续与 exactly-once；这里不再创建第二套
+            close task，也不吞 CancelledError/close 异常。
+            """
+            await owned.aclose()
 
         if resp.status_code >= 400:
-            content = await resp.aread()
-            await resp.aclose()
-            return raw_response(content, resp.status_code, response_headers(resp))
+            try:
+                content = await resp.aread()
+            finally:
+                # aread 失败/取消也不能漏掉上游 stream 的 close。
+                await close_upstream_once()
+            hdrs = response_headers(resp)
+            if extra_headers:
+                hdrs = _merge_gate_headers(hdrs, extra_headers)
+            return raw_response(content, resp.status_code, hdrs)
 
         async def body_iter():
             try:
@@ -119,10 +266,44 @@ def build_llama_router(get_sched) -> APIRouter:
                 })
                 yield f"data: {payload}\n\n".encode()
             finally:
-                await resp.aclose()
+                await close_upstream_once()
 
+        hdrs = response_headers(resp)
+        if extra_headers:
+            hdrs = _merge_gate_headers(hdrs, extra_headers)
+        # 关键：ASGI send(headers) 在 body_iter 启动前失败时，生成器 finally 不会执行；
+        # 必须让响应对象自身在 __call__ finally 里关闭上游流。
         return raw_streaming_response(
-            body_iter(), resp.status_code, response_headers(resp))
+            body_iter(), resp.status_code, hdrs, on_close=close_upstream_once)
+
+    def self_current_route(registry, sched) -> ModelRoute | None:
+        """缺省 model 的当前身份：只认 lease 明确登记的活动配方，猜不到才用默认。"""
+        active = sched.lease.active_recipe
+        if not active:
+            return None
+        route = registry.route_for_recipe(active)
+        if route is not None:
+            return route
+        try:
+            return registry.resolve(active)
+        except ModelRouteError:
+            return None
+
+    @router.get("/v1/models")
+    async def list_models() -> Response:
+        """列注册表里的全部正式模型/别名；绝不因当前没加载而 503。"""
+        sched: Scheduler = get_sched()
+        if not sched.registry.ok:
+            return JSONResponse(
+                status_code=503,
+                headers={"X-Gpu-Gate-State": sched.lease.state.value},
+                content=registry_error_payload(
+                    ModelRouteError(sched.registry.error or "注册表为空")),
+            )
+        return JSONResponse(
+            headers={"X-Gpu-Gate-State": sched.lease.state.value},
+            content=sched.registry.models_payload(),
+        )
 
     @router.api_route(
         "/{full_path:path}",
@@ -136,9 +317,9 @@ def build_llama_router(get_sched) -> APIRouter:
         # 流式响应前不读 body → 关连接时 TCP RST → mitm 丢响应尾部。
         body = await request.body()
 
-        needs_gpu = any(path.startswith(p) for p in INFERENCE_PREFIXES)
+        needs_model = any(path.startswith(p) for p in INFERENCE_PREFIXES)
 
-        if not needs_gpu:
+        if not needs_model:
             # WebUI 静态资源、/health、/props 等：不抢卡直接透传。
             # llama 容器不在时给个可读的提示，而不是干巴巴 502。
             if not sched.probe.llama_container_running:
@@ -157,26 +338,156 @@ def build_llama_router(get_sched) -> APIRouter:
                 )
             return await _proxy_plain(request, sched, body)
 
-        # 推理请求：要争 GPU
+        # ---- 推理/模型绑定端点：先精确解析 model，再做任何 GPU/Docker 动作 ----
+        if not body:
+            return _error_response(
+                sched, 400, f"{path} 需要 JSON 请求体（含 model）",
+                "invalid_json", param="body")
         try:
-            await sched.acquire_for_llm()
+            payload = json.loads(body)
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            return _error_response(
+                sched, 400, f"请求体不是合法 JSON: {exc}", "invalid_json",
+                param="body")
+        if not isinstance(payload, dict):
+            return _error_response(
+                sched, 400, "请求体顶层必须是 JSON object", "invalid_payload",
+                param="body")
+
+        registry = sched.registry
+        if not registry.ok:
+            return JSONResponse(
+                status_code=503,
+                headers={"X-Gpu-Gate-State": sched.lease.state.value},
+                content=registry_error_payload(
+                    ModelRouteError(registry.error or "注册表为空")),
+            )
+
+        has_model = "model" in payload
+        requested = payload.get("model") if has_model else None
+        # 缺 model 与显式 null 必须严格区分：显式 null/空/错类型 400，且零副作用；
+        # 缺 model 才沿当前已明确匹配的活动模型，避免把已运行的 客户端 切回默认 Qwen。
+        if has_model and (requested is None or not isinstance(requested, str)
+                          or not requested):
+            return _error_response(
+                sched, 400, "model 必须是非空字符串；显式 null/空值不会被当成缺省",
+                "invalid_model", param="model")
+        try:
+            if has_model:
+                route: ModelRoute = registry.resolve(requested)
+            else:
+                route = self_current_route(registry, sched) or registry.resolve(None)
+        except UnknownModelError as exc:
+            # 必须先于任何 Docker/上游动作返回；不能拿旧模型代答。
+            sched.lease.log("model_404", f"{path} model={requested!r} → {exc}")
+            return _error_response(
+                sched, 404, str(exc), "model_not_found", param="model",
+                error_type="invalid_request_error")
+        except InvalidModelError as exc:
+            return _error_response(
+                sched, 400, str(exc), "invalid_model", param="model")
+        except ModelRouteError as exc:
+            return JSONResponse(
+                status_code=503,
+                headers={"X-Gpu-Gate-State": sched.lease.state.value},
+                content=registry_error_payload(exc),
+            )
+
+        try:
+            effective, payload = apply_reasoning(path, payload, route)
+        except ReasoningError as exc:
+            sched.lease.log("reasoning_400", f"{path} → {exc.message}")
+            return _error_response(
+                sched, 400, exc.message, exc.code,
+                param="reasoning_effort" if "reasoning" in exc.code
+                or "effort" in exc.message else "model")
+
+        # 上游只认该配方自己的 alias；把公开模型名稳定改写成 upstream_model。
+        payload["model"] = route.upstream_model
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+        model_hdr = route.name
+        applied = "true" if reasoning_applied(path) else "false"
+        gate_headers = {
+            "X-Gpu-Gate-Model": model_hdr,
+            "X-Gpu-Gate-Recipe": route.recipe,
+            "X-Gpu-Gate-Reasoning": effective,
+            "X-Gpu-Gate-Reasoning-Applied": applied,
+        }
+        if isinstance(requested, str) and requested and requested != route.name:
+            gate_headers["X-Gpu-Gate-Requested-Model"] = requested
+
+        pin = sched.begin_request_pin(route)
+        try:
+            await sched.ensure_model_for_request(route, pin)
         except GpuBusy as exc:
+            pin.release()
             sched.lease.log("llm_503", f"{path} → 503: {exc.reason}")
             return busy_response(exc, sched.lease.state.value)
-
-        wants_stream = False
-        if body:
-            try:
-                wants_stream = bool(json.loads(body).get("stream"))
-            except (json.JSONDecodeError, AttributeError, ValueError):
-                wants_stream = False
+        except ModelUnavailable as exc:
+            pin.release()
+            sched.lease.log("model_503", f"{path} model={route.name!r} → {exc.message}")
+            return JSONResponse(
+                status_code=503,
+                headers={
+                    "Retry-After": str(exc.retry_after),
+                    "X-Gpu-Gate-State": sched.lease.state.value,
+                    "X-Gpu-Gate-Model": model_hdr,
+                    "X-Gpu-Gate-Recipe": route.recipe,
+                    "X-Gpu-Gate-Reasoning": effective,
+                    "X-Gpu-Gate-Reasoning-Applied": (
+                        "true" if reasoning_applied(path) else "false"),
+                },
+                content={"error": {
+                    "message": exc.message,
+                    "type": "server_error",
+                    "code": "model_unavailable",
+                    "param": "model",
+                }},
+            )
+        except asyncio.CancelledError:
+            pin.release()
+            sched.settle_cancelled_wait()
+            raise
+        except Exception as exc:  # noqa: BLE001
+            pin.release()
+            sched.lease.log("llm_error", f"{path} 就绪失败: {type(exc).__name__}: {exc}")
+            return _error_response(
+                sched, 503, f"模型就绪失败: {exc}", "model_unavailable",
+                error_type="server_error")
 
         sched.lease.last_llm_activity = time.monotonic()
-        if wants_stream:
-            return await _proxy_stream(request, sched, body)
-        return await _proxy_plain(request, sched, body)
+        wants_stream = bool(payload.get("stream"))
+        try:
+            if wants_stream:
+                response = await _proxy_stream(request, sched, body, gate_headers)
+            else:
+                response = await _proxy_plain(request, sched, body, gate_headers)
+        except BaseException:
+            pin.release()
+            raise
+        # 非流式/错误响应也要等 ASGI 完整发送后才释放；流式则在整个响应生命周期后释放。
+        return _PinnedResponse(response, pin)
 
     return router
+
+
+class _PinnedResponse(Response):
+    """把响应生命周期和 request pin 绑死：完整发送/断开/异常都 exactly-once 释放。
+
+    必须继承 Response：FastAPI 只把 Response 实例直接交给 ASGI，否则会尝试
+    jsonable_encoder 一个自定义对象并报错。
+    """
+
+    def __init__(self, inner: Response, pin) -> None:
+        super().__init__(content=b"", status_code=inner.status_code)
+        self.inner = inner
+        self.pin = pin
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await self.inner(scope, receive, send)
+        finally:
+            self.pin.release()
 
 
 def _offline_page(sched: Scheduler) -> str:

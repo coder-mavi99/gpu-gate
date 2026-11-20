@@ -15,6 +15,7 @@ llama.cpp 事实（已核实官方 README）：
 """
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass
 
@@ -30,6 +31,8 @@ class LlamaStatus:
     inferring: bool = False      # 有请求正在跑
     sleeping: bool = False
     slots_available: bool | None = None
+    # 忙闲探测是否成功。探测失败/端点禁用/指标缺失时不能把"看起来不忙"当成空闲。
+    busy_known: bool = False
     alias: str = ""
     error: str = ""
     checked_at: float = 0.0
@@ -37,7 +40,7 @@ class LlamaStatus:
     @property
     def idle_and_known(self) -> bool:
         """确实空闲：可达、健康、没在推理。探测失败不算空闲。"""
-        return self.reachable and self.healthy and not self.inferring
+        return self.reachable and self.healthy and self.busy_known and not self.inferring
 
     def to_json(self) -> dict:
         return {
@@ -46,6 +49,8 @@ class LlamaStatus:
             "healthy": self.healthy,
             "loading": self.loading,
             "inferring": self.inferring,
+            "busy_known": self.busy_known,
+            "slots_available": self.slots_available,
             "sleeping": self.sleeping,
             "alias": self.alias,
             "error": self.error,
@@ -99,10 +104,67 @@ class LlamaBackend:
             pass
 
         if busy_probe == "vllm_metrics":
-            st.inferring = await self._vllm_busy(client)
+            st.inferring = await self._vllm_busy(client, st)
+        elif busy_probe in ("llamacpp_metrics", "llama_cpp_metrics", "llama_metrics"):
+            st.inferring = await self._llamacpp_metrics_busy(client, st)
         else:
             st.inferring = await self._llamacpp_busy(client, st)
         return st
+
+    @staticmethod
+    def _parse_slot(slot: object) -> tuple[str, str]:
+        """解析一个 slot 的忙闲证据。
+
+        返回 (kind, detail)：kind 为 idle/busy/unknown。仅有 id、未知 state
+        枚举、非法字段类型、多个字段互相冲突时都返回 unknown；绝不能因为
+        “有 id” 或 “state 是 str/int” 就当成已知空闲。
+        """
+        if not isinstance(slot, dict):
+            return "unknown", "slot 不是对象"
+        if "id" in slot and (
+                isinstance(slot["id"], bool)
+                or not isinstance(slot["id"], (int, str))):
+            return "unknown", "id 字段类型非法"
+
+        evidence: list[tuple[str, str]] = []
+        for key in ("is_processing", "processing"):
+            if key not in slot:
+                continue
+            value = slot[key]
+            if not isinstance(value, bool):
+                return "unknown", f"{key} 不是 bool"
+            evidence.append(("busy" if value else "idle", key))
+
+        if "state" in slot:
+            value = slot["state"]
+            if isinstance(value, bool):
+                return "unknown", "state 是 bool"
+            if isinstance(value, int):
+                # llama.cpp 当前版本：0 idle，1/2 表示处理中/加载；其余未知。
+                if value == 0:
+                    evidence.append(("idle", "state=0"))
+                elif value in (1, 2):
+                    evidence.append(("busy", f"state={value}"))
+                else:
+                    return "unknown", f"state 枚举未知: {value!r}"
+            elif isinstance(value, str):
+                token = value.strip().lower()
+                if token in ("idle", "unloaded", "sleeping", "ready"):
+                    evidence.append(("idle", f"state={value!r}"))
+                elif token in ("processing", "busy", "running", "loading"):
+                    evidence.append(("busy", f"state={value!r}"))
+                else:
+                    return "unknown", f"state 枚举未知: {value!r}"
+            else:
+                return "unknown", f"state 类型非法: {type(value).__name__}"
+
+        if not evidence:
+            return "unknown", "只有 id，缺少可解释的 processing/state"
+        kinds = {kind for kind, _ in evidence}
+        if len(kinds) != 1:
+            return "unknown", "processing/state 互相冲突: " + ", ".join(
+                detail for _, detail in evidence)
+        return next(iter(kinds)), ""
 
     async def _llamacpp_busy(self, client: httpx.AsyncClient, st: LlamaStatus) -> bool:
         """/slots 有 processing 就是在推理。端点可能被禁用（501）。"""
@@ -110,45 +172,102 @@ class LlamaBackend:
             resp = await client.get(f"{self.base}/slots", timeout=self.timeout)
             if resp.status_code == 501:
                 st.slots_available = False
-                return False   # 无法判断，保守当不忙（真忙时切换会等 /health 变化）
+                st.busy_known = False
+                return False   # 端点被禁用：忙闲未知，破坏性切换必须保守
             if resp.status_code != 200:
                 st.slots_available = False
+                st.busy_known = False
                 return False
-            st.slots_available = True
             slots = resp.json()
-            if isinstance(slots, list):
-                for s in slots:
-                    if not isinstance(s, dict):
-                        continue
-                    # 不同版本字段名不一致，全都兼容
-                    if s.get("is_processing") is True:
-                        return True
-                    if s.get("state") in (1, 2, "processing"):
-                        return True
-                    if s.get("processing") is True:
-                        return True
-            return False
+            if not isinstance(slots, list):
+                st.slots_available = False
+                st.busy_known = False
+                return False
+            # 空 [] 在 NInfer/llama.cpp 是合法的空闲；非空项必须有可解释的
+            # processing/state 证据，否则宁可 unknown，也不能把坏数据当空闲。
+            parsed: list[tuple[str, str]] = []
+            for slot in slots:
+                kind, detail = self._parse_slot(slot)
+                if kind == "unknown":
+                    st.slots_available = True
+                    st.busy_known = False
+                    st.error = detail
+                    return False
+                parsed.append((kind, detail))
+            st.slots_available = True
+            st.busy_known = True
+            return any(kind == "busy" for kind, _ in parsed)
         except (httpx.HTTPError, ValueError):
             st.slots_available = False
+            st.busy_known = False
             return False
 
-    async def _vllm_busy(self, client: httpx.AsyncClient) -> bool:
-        """vLLM: /metrics 的 vllm:num_requests_running > 0。"""
+    async def _vllm_busy(self, client: httpx.AsyncClient, st: LlamaStatus) -> bool:
+        """vLLM: /metrics 的 vllm:num_requests_running > 0。缺失即未知。"""
         try:
             resp = await client.get(f"{self.base}/metrics", timeout=self.timeout)
             if resp.status_code != 200:
+                st.busy_known = False
                 return False
+            found = False
+            busy = False
             for line in resp.text.splitlines():
                 if line.startswith("#"):
                     continue
                 if "num_requests_running" in line:
                     try:
-                        if float(line.rsplit(None, 1)[-1]) > 0:
-                            return True
+                        found = True
+                        value = float(line.rsplit(None, 1)[-1])
                     except (ValueError, IndexError):
-                        continue
-            return False
+                        st.busy_known = False
+                        return False
+                    if not math.isfinite(value) or value < 0:
+                        st.busy_known = False
+                        return False
+                    if value > 0:
+                        busy = True
+            st.busy_known = found
+            return busy if found else False
         except httpx.HTTPError:
+            st.busy_known = False
+            return False
+
+    async def _llamacpp_metrics_busy(self, client: httpx.AsyncClient,
+                                     st: LlamaStatus) -> bool:
+        """NInfer/新版 llama.cpp：/metrics 的 requests_processing/deferred。
+
+        指标缺失或解析失败一律 busy_known=False（忙闲未知），不得放行破坏性切换。
+        """
+        try:
+            resp = await client.get(f"{self.base}/metrics", timeout=self.timeout)
+            if resp.status_code != 200:
+                st.busy_known = False
+                return False
+            required = {"llamacpp:requests_processing", "llamacpp:requests_deferred"}
+            values: dict[str, list[float]] = {name: [] for name in required}
+            for line in resp.text.splitlines():
+                if not line or line.startswith("#"):
+                    continue
+                name = line.split("{", 1)[0].split(None, 1)[0]
+                if name not in required:
+                    continue
+                try:
+                    value = float(line.rsplit(None, 1)[-1])
+                except (ValueError, IndexError):
+                    st.busy_known = False
+                    return False
+                if not math.isfinite(value) or value < 0:
+                    st.busy_known = False
+                    return False
+                values[name].append(value)
+            # 必须两个计数都出现；只有 processing 无法排除 deferred 排队。
+            if any(not values[name] for name in required):
+                st.busy_known = False
+                return False
+            st.busy_known = True
+            return sum(sum(v) for v in values.values()) > 0
+        except httpx.HTTPError:
+            st.busy_known = False
             return False
 
     async def try_sleep(self, client: httpx.AsyncClient) -> tuple[bool, str]:

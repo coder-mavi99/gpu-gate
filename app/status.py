@@ -14,7 +14,10 @@ import time
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
-from .recipes import RecipeError, build_docker_args
+from .model_routes import (
+    ModelRouteError, ReasoningError, UnknownModelError, normalize_effort,
+)
+from .recipes import RecipeError, RecipeIdentityError, build_docker_args
 from .scheduler import Scheduler
 from .state import State
 
@@ -50,6 +53,21 @@ def build_status_router(get_sched) -> APIRouter:
             "llama_container_running": p.llama_container_running,
             "probe_age_sec": round(time.monotonic() - p.at, 1) if p.at else None,
             "llm_waiters": sched._llm_waiters,
+            "active_pins": len([x for x in sched._pins.values() if not x.released]),
+            "comfy_reservations": sched._comfy_reservations,
+            "models": {
+                "source": sched.registry.source,
+                "path": sched.registry.path,
+                "default_model": sched.registry.default_model,
+                "error": sched.registry.error,
+                "items": [
+                    {"id": r.name, "recipe": r.recipe,
+                     "upstream_model": r.upstream_model,
+                     "aliases": list(r.aliases),
+                     "reasoning_effort": r.reasoning_effort}
+                    for r in sched.registry.routes()
+                ],
+            },
             "config": {
                 "comfy_grace_sec": sched.cfg.comfy_grace_sec,
                 "llm_wait_busy_sec": sched.cfg.llm_wait_busy_sec,
@@ -58,7 +76,7 @@ def build_status_router(get_sched) -> APIRouter:
                 "switch_timeout_sec": sched.cfg.switch_timeout_sec,
                 "comfy_acquire_timeout_sec": sched.cfg.comfy_acquire_timeout_sec,
                 "vram_free_mb": sched.cfg.vram_free_mb,
-                "default_recipe": sched.cfg.default_recipe,
+                "default_recipe": sched.startup_recipe(),
                 "allow_docker_restart": sched.cfg.allow_docker_restart,
             },
             "recipes": {
@@ -73,7 +91,7 @@ def build_status_router(get_sched) -> APIRouter:
                     "dropped": r.dropped,
                     "is_active": name == sched.lease.active_recipe,
                     "is_requested": name == sched.lease.requested_recipe,
-                    "protected": name in sched.lease.protected_recipes(),
+                    "protected": name in sched.protected_recipes(),
                     "raw_command": r.raw_command,
                     "docker_argv": build_docker_args(r, sched.cfg.managed_label),
                 }
@@ -129,6 +147,55 @@ def build_status_router(get_sched) -> APIRouter:
         sched.lease.fault_reason = ""
         return JSONResponse({"ok": True, "message": "已清除，调度器将重新评估"})
 
+    # ---------------- 模型与思考档位 ----------------
+
+    @router.get("/api/models")
+    async def api_models(sched: Scheduler = Depends(check_token)) -> JSONResponse:
+        return JSONResponse({
+            "ok": sched.registry.ok,
+            "source": sched.registry.source,
+            "path": sched.registry.path,
+            "default_model": sched.registry.default_model,
+            "error": sched.registry.error,
+            "models": [
+                {"id": r.name, "recipe": r.recipe,
+                 "upstream_model": r.upstream_model,
+                 "aliases": list(r.aliases),
+                 "reasoning_effort": r.reasoning_effort}
+                for r in sched.registry.routes()
+            ],
+        })
+
+    @router.post("/api/models/{model}/reasoning")
+    async def set_model_reasoning(
+        model: str,
+        payload: dict = Body(...),
+        sched: Scheduler = Depends(check_token),
+    ) -> JSONResponse:
+        if "reasoning_effort" not in payload:
+            return JSONResponse(
+                {"ok": False, "message": "缺少 reasoning_effort"}, status_code=400)
+        try:
+            # 先校验类型/档位，绝不接受 off/none 之类关思考值。
+            normalize_effort(payload.get("reasoning_effort"))
+            async with sched._registry_lock:
+                route = sched.registry.set_reasoning(
+                    model, payload.get("reasoning_effort"))
+        except UnknownModelError as exc:
+            return JSONResponse({"ok": False, "message": str(exc)}, status_code=404)
+        except ReasoningError as exc:
+            return JSONResponse({"ok": False, "message": exc.message}, status_code=400)
+        except ModelRouteError as exc:
+            return JSONResponse({"ok": False, "message": str(exc)}, status_code=503)
+        sched.lease.log("model_reasoning",
+                        f"{route.name} reasoning_effort={route.reasoning_effort}")
+        return JSONResponse({
+            "ok": True,
+            "message": f"{route.name} 默认思考档位已设为 {route.reasoning_effort}",
+            "model": route.name,
+            "reasoning_effort": route.reasoning_effort,
+        })
+
     # ---------------- 配方管理（用户第 8 条）----------------
 
     @router.post("/api/recipes/{name}/activate")
@@ -141,28 +208,16 @@ def build_status_router(get_sched) -> APIRouter:
         if name == sched.lease.active_recipe and sched.probe.llama_container_running:
             return JSONResponse({"ok": True, "message": f"{name} 已是当前激活配方"})
 
-        # GPU 在 llama 手上且空闲 → 立刻重建；否则记为 REQUESTED NEXT
-        llama_idle = (
-            sched.lease.state is State.LLAMA_HOME
-            and sched.probe.llama
-            and not sched.probe.llama.inferring
-        )
-        if llama_idle:
-            sched.lease.requested_recipe = name
-            ok, msg = await sched._start_llama()
-            if ok:
-                return JSONResponse({"ok": True, "message": f"已切换到 {name}：{msg}"})
+        # 统一走 scheduler 排他切换路径：在途 pin / 推理 / Comfy 持卡时只登记
+        ok, msg = await sched.activate_recipe(name, "状态页 Activate")
+        if not ok:
             sched.lease.log("error", f"切换配方失败: {msg}")
             return JSONResponse({"ok": False, "message": msg}, status_code=500)
-
-        sched.lease.requested_recipe = name
-        sched.lease.log("manual", f"配方 {name} 记为 REQUESTED NEXT（不打断当前任务）")
-        return JSONResponse({
-            "ok": True,
-            "message": f"GPU 当前不在 llama 空闲手上，{name} 已记为下次使用；"
-                       "不会打断正在跑的任务",
-            "requested": name,
-        })
+        body = {"ok": True, "message": msg}
+        if (sched.lease.requested_recipe == name
+                and sched.lease.active_recipe != name):
+            body["requested"] = name
+        return JSONResponse(body)
 
     @router.post("/api/recipes")
     async def save_recipe(
@@ -171,8 +226,29 @@ def build_status_router(get_sched) -> APIRouter:
     ) -> JSONResponse:
         name = (payload.get("name") or "").strip()
         command = payload.get("command") or ""
+        protected = name in sched.protected_recipes()
+
+        # 存在性只决定是否合并旧元数据；protected 只决定身份是否可改。
+        # 不能再用 protected 决定是否加载 previous，否则未引用配方会被
+        # parse 默认值重置 busy_probe/health_path/alias。
+        previous = None
+        if name in sched.recipes.list_names():
+            try:
+                previous = sched.recipes.load(name)
+            except RecipeError as exc:
+                return JSONResponse({"ok": False, "message": str(exc)},
+                                    status_code=400)
         try:
-            rec = sched.recipes.save(name, command)   # 存前解析校验
+            # 唯一的保存事务：parse 一次、protected 身份比较、previous 元数据
+            # 合并、最后原子替换。解析/身份失败均不会触碰原文件。
+            rec = sched.recipes.save(
+                name, command, previous=previous, protected=protected)
+            if sched.registry.source == "inferred":
+                new_reg = type(sched.registry).load_safe(sched.cfg, sched.recipes)
+                if new_reg.ok:
+                    sched.registry = new_reg
+        except RecipeIdentityError as exc:
+            return JSONResponse({"ok": False, "message": str(exc)}, status_code=400)
         except RecipeError as exc:
             return JSONResponse({"ok": False, "message": str(exc)}, status_code=400)
         return JSONResponse({
@@ -186,7 +262,11 @@ def build_status_router(get_sched) -> APIRouter:
     @router.delete("/api/recipes/{name}")
     async def delete_recipe(name: str, sched: Scheduler = Depends(check_token)) -> JSONResponse:
         try:
-            sched.recipes.delete(name, sched.lease.protected_recipes())
+            sched.recipes.delete(name, sched.protected_recipes())
+            if sched.registry.source == "inferred":
+                new_reg = type(sched.registry).load_safe(sched.cfg, sched.recipes)
+                if new_reg.ok:
+                    sched.registry = new_reg
         except RecipeError as exc:
             return JSONResponse({"ok": False, "message": str(exc)}, status_code=400)
         return JSONResponse({"ok": True, "message": f"配方 {name} 已删除"})
@@ -294,6 +374,11 @@ border-radius:7px;padding:10px 13px;margin-top:7px;font-size:13px;animation:in .
   <div class="card"><h2>llama</h2><div id="llama"></div></div>
 </div>
 <div class="grid" style="margin-top:12px">
+  <div class="card" style="grid-column:1/-1"><h2>模型与思考档位</h2>
+    <p class="muted">正式模型 × 配方映射；默认思考档位持久化，只允许
+      low / medium / xhigh。关闭思考（off/none）会被网关拒绝。</p>
+    <div id="models"></div>
+  </div>
   <div class="card" style="grid-column:1/-1"><h2>模型配方</h2>
     <div id="recipes"></div>
     <details><summary>+ 新增配方</summary>
@@ -319,6 +404,11 @@ const T = new URLSearchParams(location.search).get('token') || '';
 const q = p => p + (p.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(T);
 const esc = s => String(s ?? '').replace(/[<>&"]/g, c =>
   ({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;'}[c]));
+const jsq = s => JSON.stringify(String(s ?? ''))
+  .replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026');
+// 未保存的档位草稿按 model 保存；轮询重建下拉时不能覆盖用户正在编辑的值。
+const drafts = new Map();
+function draftReasoning(model, value) { drafts.set(model, value); }
 const kv = (k, v) => `<div class="kv"><span>${k}</span><span>${v}</span></div>`;
 
 function toast(msg, ok) {
@@ -330,7 +420,8 @@ function toast(msg, ok) {
 }
 const STATE_CLS = {
   LLAMA_HOME: 'ok', COMFY_BUSY: 'info', COMFY_GRACE: 'warn',
-  SWITCH_TO_COMFY: 'warn', SWITCH_TO_LLAMA: 'warn', FAULT: 'bad',
+  SWITCH_TO_COMFY: 'warn', SWITCHING_MODEL: 'warn',
+  SWITCH_TO_LLAMA: 'warn', FAULT: 'bad',
 };
 
 async function act(path) {
@@ -367,6 +458,18 @@ async function saveRecipe() {
   const j = await r.json();
   toast(j.ok ? `${j.message}（镜像 ${j.parsed.image}）` : j.message, j.ok);
   if (j.ok) { document.getElementById('nc').value = ''; refresh(); }
+}
+async function setReasoning(model) {
+  const sel = document.getElementById('rs-' + model);
+  const value = sel ? sel.value : 'low';
+  const r = await fetch(q(`/api/models/${encodeURIComponent(model)}/reasoning`), {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({reasoning_effort: value}),
+  });
+  const j = await r.json();
+  toast(j.message || (j.ok ? '已保存' : '保存失败'), j.ok);
+  if (j.ok) drafts.delete(model);  // 只有服务端确认成功才收敛到服务器值
+  refresh();
 }
 async function loadLog(which) {
   const el = document.getElementById('clog');
@@ -445,6 +548,25 @@ async function refresh() {
     + (l.error ? kv('错误', esc(l.error)) : '')
   ) : '—';
 
+  const M = (d.models && d.models.items) || [];
+  document.getElementById('models').innerHTML = M.length
+    ? M.map(m => {
+      const chosen = drafts.has(m.id) ? drafts.get(m.id) : m.reasoning_effort;
+      const opts = ['low', 'medium', 'xhigh'].map(v =>
+        `<option value="${v}" ${chosen === v ? 'selected' : ''}>${v}</option>`).join('');
+      return `<div class="rc">
+        <h3>${esc(m.id)} <span class="pill info">${esc(m.recipe)}</span></h3>
+        ${kv('上游 alias', esc(m.upstream_model))}
+        ${kv('别名', esc((m.aliases || []).join(', ')) || '—')}
+        <div class="row">
+          <label class="muted">默认思考档位
+            <select id="rs-${esc(m.id)}" onchange="draftReasoning(${esc(jsq(m.id))}, this.value)" style="background:#0d1117;color:#c9d1d9;border:1px solid #30363d;border-radius:6px;padding:5px 8px;margin-left:6px">${opts}</select>
+          </label>
+          <button class="g" onclick="setReasoning(${esc(jsq(m.id))})">保存档位</button>
+        </div></div>`;
+    }).join('')
+    : `<span class="muted">注册表不可用：${esc(d.models && d.models.error || '空')}</span>`;
+
   const R = d.recipes || {};
   document.getElementById('recipes').innerHTML = Object.keys(R).length
     ? Object.entries(R).map(([n, r]) => {
@@ -459,10 +581,10 @@ async function refresh() {
         <details><summary>查看完整 docker 命令</summary>
           <pre>${esc(r.docker_argv.join(' '))}</pre></details>
         <div class="row">
-          <button class="g" onclick="activate('${esc(n)}')"
+          <button class="g" onclick="activate(${esc(jsq(n))})"
             ${r.is_active ? 'disabled' : ''}>Activate</button>
-          <button onclick='editRecipe(${JSON.stringify(n)}, ${JSON.stringify(r.raw_command)})'>Edit</button>
-          <button class="r" onclick="delRecipe('${esc(n)}')"
+          <button onclick="editRecipe(${esc(jsq(n))}, ${esc(jsq(r.raw_command))})">Edit</button>
+          <button class="r" onclick="delRecipe(${esc(jsq(n))})"
             ${r.protected ? 'disabled title="激活或已请求的配方不允许删除"' : ''}>Delete</button>
         </div></div>`;
     }).join('')

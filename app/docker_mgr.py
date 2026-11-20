@@ -26,6 +26,10 @@ class ContainerInfo:
     status: str = ""
     recipe: str = ""
     exists: bool = False
+    # False 表示 inspect 没有得到可判定的 Docker 事实（daemon/JSON/State/
+    # Running 形状异常）；旧 fake fixture 不传该字段时保持已知，兼容原测试。
+    known: bool = True
+    error: str = ""
 
 
 class DockerManager:
@@ -59,22 +63,87 @@ class DockerManager:
         except Exception as exc:  # noqa: BLE001
             return False, f"{type(exc).__name__}: {exc}"
 
+    @staticmethod
+    def _not_found_target(stderr: str, name: str) -> bool:
+        """只接受明确且针对本次目标的 not-found；宽泛字符串/substring 不算。"""
+        target = name.lstrip("/")
+        prefixes = (
+            "Error: No such object: ",
+            "Error: No such container: ",
+            "Error response from daemon: No such object: ",
+            "Error response from daemon: No such container: ",
+        )
+        for line in stderr.splitlines():
+            line = line.strip()
+            for prefix in prefixes:
+                if line[:len(prefix)].lower() == prefix.lower():
+                    found = line[len(prefix):].strip().lstrip("/")
+                    if found == target:
+                        return True
+        return False
+
+    @staticmethod
+    def _unknown(name: str, reason: str) -> ContainerInfo:
+        return ContainerInfo(name=name, exists=False, running=False,
+                             known=False, error=reason[:300])
+
     async def inspect(self, name: str) -> ContainerInfo:
         info = ContainerInfo(name=name)
-        rc, out, _ = await self._run(["inspect", name], timeout=20)
+        rc, out, err = await self._run(["inspect", name], timeout=20)
         if rc != 0:
-            return info
+            if self._not_found_target(err, name):
+                info.exists = False
+                info.running = False
+                info.status = "absent"
+                info.known = True
+                return info
+            reason = err.strip() or out.strip() or f"docker inspect rc={rc}"
+            return self._unknown(name, reason)
         try:
-            data = json.loads(out)[0]
-        except (json.JSONDecodeError, IndexError, KeyError):
-            return info
+            data = json.loads(out)
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            return self._unknown(name, f"docker inspect JSON 非法: {exc}")
+        # docker inspect 的真实顶层是 array-of-object，且本次只查询一个目标。
+        if not isinstance(data, list) or len(data) != 1:
+            return self._unknown(
+                name, "docker inspect 顶层必须是恰好一个 object 的 array")
+        item = data[0]
+        if not isinstance(item, dict):
+            return self._unknown(name, "docker inspect array 元素必须是 object")
+        state = item.get("State")
+        if not isinstance(state, dict):
+            return self._unknown(name, "docker inspect 缺少合法 State object")
+        if "Running" not in state:
+            return self._unknown(name, "docker inspect State 缺少 Running")
+        running = state["Running"]
+        if type(running) is not bool:
+            return self._unknown(
+                name, f"docker inspect State.Running 类型非法: {type(running).__name__}")
+        status = state.get("Status", "")
+        if not isinstance(status, str):
+            return self._unknown(name, "docker inspect State.Status 类型非法")
+        item_id = item.get("Id", "")
+        if not isinstance(item_id, str):
+            return self._unknown(name, "docker inspect Id 类型非法")
+        config = item.get("Config")
+        if config is None:
+            config = {}
+        if not isinstance(config, dict):
+            return self._unknown(name, "docker inspect Config 类型非法")
+        labels = config.get("Labels")
+        if labels is None:
+            labels = {}
+        if not isinstance(labels, dict):
+            return self._unknown(name, "docker inspect Config.Labels 类型非法")
+        recipe = labels.get("gpu-gate.recipe", "")
+        if not isinstance(recipe, str):
+            return self._unknown(name, "docker inspect recipe label 类型非法")
         info.exists = True
-        info.id = data.get("Id", "")[:12]
-        st = data.get("State") or {}
-        info.running = bool(st.get("Running"))
-        info.status = st.get("Status", "")
-        labels = (data.get("Config") or {}).get("Labels") or {}
-        info.recipe = labels.get("gpu-gate.recipe", "")
+        info.known = True
+        info.id = item_id[:12]
+        info.running = running
+        info.status = status
+        info.recipe = recipe
         return info
 
     async def list_managed(self) -> list[ContainerInfo]:
@@ -88,6 +157,8 @@ class DockerManager:
 
     async def stop(self, name: str, grace_sec: int = 20) -> tuple[bool, str]:
         info = await self.inspect(name)
+        if not info.known:
+            return False, f"{name} Docker 状态未知，未停止: {info.error}"
         if not info.exists:
             return True, f"{name} 不存在，无需停止"
         if not info.running:
@@ -100,6 +171,8 @@ class DockerManager:
 
     async def remove(self, name: str, force: bool = True) -> tuple[bool, str]:
         info = await self.inspect(name)
+        if not info.known:
+            return False, f"{name} Docker 状态未知，未删除: {info.error}"
         if not info.exists:
             return True, f"{name} 不存在"
         args = ["rm"] + (["-f"] if force else []) + [name]
@@ -152,6 +225,10 @@ class DockerManager:
         except DockerError as exc:
             return [f"孤儿扫描失败: {exc}"]
         for info in managed:
+            if not info.known:
+                notes.append(
+                    f"回收孤儿 {info.name} 失败: Docker 事实未知: {info.error}")
+                continue
             if keep_name and info.name == keep_name and info.running:
                 notes.append(f"接管仍在运行的 {info.name}（recipe={info.recipe or '?'}）")
                 continue
