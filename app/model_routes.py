@@ -12,11 +12,16 @@ from __future__ import annotations
 import json
 import os
 import tempfile
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable
 
 SUPPORTED_EFFORTS = ("low", "medium", "xhigh")
+# 可按路由注入的采样参数（只填客户端没给的键，绝不覆盖显式值）。
+SAMPLING_KEYS = (
+    "temperature", "top_p", "top_k", "min_p",
+    "presence_penalty", "frequency_penalty", "repetition_penalty",
+)
 _EFFORT_SYNONYMS = {
     "low": "low",
     "medium": "medium",
@@ -99,6 +104,8 @@ class ModelRoute:
     upstream_model: str
     aliases: tuple[str, ...] = ()
     reasoning_effort: str = "low"
+    # 客户端没显式给时补上的采样默认值（官方推荐值），见 SAMPLING_KEYS。
+    sampling: dict[str, Any] = field(default_factory=dict)
 
     @property
     def tokens(self) -> tuple[str, ...]:
@@ -203,9 +210,34 @@ class ModelRegistry:
                 effort = canonical_reasoning(raw.get("reasoning_effort", "low"))
             except ReasoningError as exc:
                 raise ModelRouteError(f"模型 {name!r}: {exc}") from exc
+            sampling: dict[str, Any] = {}
+            raw_sampling = raw.get("sampling", {})
+            if raw_sampling is None:
+                raw_sampling = {}
+            if not isinstance(raw_sampling, dict):
+                raise ModelRouteError(f"模型 {name!r} 的 sampling 必须是 object")
+            for key in SAMPLING_KEYS:
+                if key not in raw_sampling or raw_sampling[key] is None:
+                    continue
+                value = raw_sampling[key]
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    raise ModelRouteError(
+                        f"模型 {name!r} 的 sampling.{key} 必须是数字")
+                if key == "top_k":
+                    if not (1 <= int(value) <= 64):
+                        raise ModelRouteError(
+                            f"模型 {name!r} 的 sampling.top_k 必须在 1..64（引擎采样路径上限）")
+                    sampling[key] = int(value)
+                    continue
+                sampling[key] = float(value)
+            unknown = set(raw_sampling) - set(SAMPLING_KEYS)
+            if unknown:
+                raise ModelRouteError(
+                    f"模型 {name!r} 的 sampling 含未知键: {sorted(unknown)}")
             models[name] = ModelRoute(
                 name=name, recipe=recipe_name, upstream_model=upstream,
-                aliases=tuple(aliases), reasoning_effort=effort)
+                aliases=tuple(aliases), reasoning_effort=effort,
+                sampling=sampling)
 
         registry = cls(path, models, source="file")
         raw_default = data.get("default_model")

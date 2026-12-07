@@ -309,3 +309,27 @@ def apply_reasoning(path: str, body: dict[str, Any], route: ModelRoute) -> tuple
         return route.reasoning_effort or "low", body
     # 其它受保护端点（未来协议）不塞未知结构，只做模型路由。
     return route.reasoning_effort or "low", body
+
+
+# 只有 OpenAI 形状的 chat 端点注入采样参数；/v1/responses 与 /v1/messages 的
+# 采样字段结构不同，绝不硬塞。
+SAMPLING_PATHS = {"/v1/chat/completions"}
+
+
+def apply_sampling(
+    path: str, body: dict[str, Any], route: ModelRoute
+) -> list[str]:
+    """按路由补采样默认值（官方推荐），返回被补上的键名。
+
+    硬约束：只填客户端**没给**的键；显式值（含 0 / false 语义的 0.0）永远优先。
+    """
+    path = path.rstrip("/") or "/"
+    defaults = getattr(route, "sampling", None) or {}
+    if not defaults or path not in SAMPLING_PATHS:
+        return []
+    applied: list[str] = []
+    for key, value in defaults.items():
+        if key not in body:
+            body[key] = value
+            applied.append(key)
+    return applied

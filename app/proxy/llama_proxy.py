@@ -27,7 +27,7 @@ from ..model_routes import (
     InvalidModelError, ModelRoute, ModelRouteError, ReasoningError,
     UnknownModelError, registry_error_payload,
 )
-from ..reasoning import apply_reasoning, reasoning_applied
+from ..reasoning import apply_reasoning, apply_sampling, reasoning_applied
 from ..scheduler import GpuBusy, ModelUnavailable, Scheduler
 from .core import forward_request_headers, response_headers, upstream_url
 from .responses import raw_response, raw_streaming_response
@@ -402,6 +402,9 @@ def build_llama_router(get_sched) -> APIRouter:
                 param="reasoning_effort" if "reasoning" in exc.code
                 or "effort" in exc.message else "model")
 
+        # 官方推荐采样参数：只补客户端没给的键，显式值优先。
+        sampling_applied = apply_sampling(path, payload, route)
+
         # 上游只认该配方自己的 alias；把公开模型名稳定改写成 upstream_model。
         payload["model"] = route.upstream_model
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
@@ -412,6 +415,7 @@ def build_llama_router(get_sched) -> APIRouter:
             "X-Gpu-Gate-Recipe": route.recipe,
             "X-Gpu-Gate-Reasoning": effective,
             "X-Gpu-Gate-Reasoning-Applied": applied,
+            "X-Gpu-Gate-Sampling": ",".join(sampling_applied) or "none",
         }
         if isinstance(requested, str) and requested and requested != route.name:
             gate_headers["X-Gpu-Gate-Requested-Model"] = requested
