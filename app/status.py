@@ -17,6 +17,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from .model_routes import (
     ModelRouteError, ReasoningError, UnknownModelError, normalize_effort,
 )
+from .proxy.llama_proxy import UI_STREAMS
 from .recipes import RecipeError, RecipeIdentityError, build_docker_args
 from .scheduler import Scheduler
 from .state import State
@@ -53,6 +54,7 @@ def build_status_router(get_sched) -> APIRouter:
             "llama_container_running": p.llama_container_running,
             "probe_age_sec": round(time.monotonic() - p.at, 1) if p.at else None,
             "llm_waiters": sched._llm_waiters,
+            "ui_streams": [s.snapshot() for s in UI_STREAMS.values()],
             "active_pins": len([x for x in sched._pins.values() if not x.released]),
             "comfy_reservations": sched._comfy_reservations,
             "models": {

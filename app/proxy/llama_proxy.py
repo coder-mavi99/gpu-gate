@@ -18,6 +18,7 @@ import asyncio
 import json
 import logging
 import time
+from typing import Awaitable
 
 import httpx
 from fastapi import APIRouter, Request, Response
@@ -31,6 +32,16 @@ from ..reasoning import apply_reasoning, apply_sampling, reasoning_applied
 from ..scheduler import GpuBusy, ModelUnavailable, Scheduler
 from .core import forward_request_headers, has_dot_segment, response_headers, upstream_url
 from .responses import raw_response, raw_streaming_response
+from .ui_streams import SharedSSEStream
+
+# Basalt 自带状态页的 SSE 端点。全进程只维护一条上游流，广播给所有浏览器：
+# 直通的话每个页面各占一个上游槽位，而 Basalt v0.7.2 的槽位断开不释放
+# （实测 8 条 ESTAB 归零后仍报满），刷新 8 次页面就永久 503。
+# 详见 app/proxy/ui_streams.py 文件头。
+UI_STREAMS: dict[str, SharedSSEStream] = {
+    "/api/state/stream": SharedSSEStream("state", history=1),
+    "/api/logs/stream": SharedSSEStream("logs", history=64),
+}
 
 # llama.cpp 官方保证这些端点不重置 idle 计时、不触发模型重载，
 # 因此不需要争抢 GPU，可直接透传（WebUI 轮询它们）
@@ -356,6 +367,57 @@ def build_llama_router(get_sched) -> APIRouter:
         return raw_streaming_response(
             body_iter(), resp.status_code, hdrs, on_close=close_upstream_once)
 
+    async def _ui_stream_response(
+        request: Request, sched: Scheduler, path: str,
+    ) -> Response:
+        """Basalt UI 状态流：单条上游流 + 多客户端广播。
+
+        为什么两条现成路径都不能走：
+        - `_proxy_plain` 会 `aread()` 等完整响应体，而 SSE 永不结束
+          → 浏览器拿到 200 却一个字节也收不到，页面永远 Connecting。
+        - `_proxy_stream` 是每客户端一条上游流，而 Basalt v0.7.2 的槽位
+          断开不释放 → 刷新 8 次就 `Too many UI streams`。
+        """
+        stream = UI_STREAMS[path]
+        url = upstream_url(sched.cfg.llama_upstream, request)
+        headers = forward_request_headers(request, sched.cfg.llama_upstream)
+        client = sched.client
+        assert client is not None
+
+        def reopen() -> Awaitable[httpx.Response]:
+            req = client.build_request(
+                "GET", url, headers=headers,
+                # read=None：SSE 没有"响应结束"这回事，绝不能让读超时掐流
+                timeout=httpx.Timeout(connect=10.0, read=None,
+                                      write=60.0, pool=10.0),
+            )
+            return client.send(req, stream=True)
+
+        if not stream.running:
+            # 冷启动（或泵已死）：先自己连一次，把上游错误原样透传给
+            # 第一个订阅者 —— 槽位满时要让前端看到 503 去重试，不能假装 200。
+            try:
+                first = await reopen()
+            except httpx.HTTPError as exc:
+                return unavailable(
+                    f"llama 上游不可达: {type(exc).__name__}: {exc}",
+                    sched.lease.state.value)
+            if first.status_code >= 400:
+                try:
+                    body = await first.aread()
+                finally:
+                    await first.aclose()
+                return raw_response(body, first.status_code, response_headers(first))
+            stream.start(first, reopen)
+
+        hdrs = [
+            ("content-type", "text/event-stream; charset=utf-8"),
+            ("cache-control", "no-cache, no-transform"),
+            ("x-accel-buffering", "no"),
+            ("connection", "keep-alive"),
+        ]
+        return raw_streaming_response(stream.subscribe(), 200, hdrs)
+
     def self_current_route(registry, sched) -> ModelRoute | None:
         """缺省 model 的当前身份：只认 lease 明确登记的活动配方，猜不到才用默认。"""
         active = sched.lease.active_recipe
@@ -423,6 +485,8 @@ def build_llama_router(get_sched) -> APIRouter:
                     status_code=503, media_type="text/html; charset=utf-8",
                     headers={"X-Gpu-Gate-State": sched.lease.state.value},
                 )
+            if path.rstrip("/") in UI_STREAMS:
+                return await _ui_stream_response(request, sched, path.rstrip("/"))
             return await _proxy_plain(request, sched, body)
 
         # ---- 推理/模型绑定端点：先精确解析 model，再做任何 GPU/Docker 动作 ----
