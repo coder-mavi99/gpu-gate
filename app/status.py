@@ -161,7 +161,9 @@ def build_status_router(get_sched) -> APIRouter:
                 {"id": r.name, "recipe": r.recipe,
                  "upstream_model": r.upstream_model,
                  "aliases": list(r.aliases),
-                 "reasoning_effort": r.reasoning_effort}
+                 "reasoning_effort": r.reasoning_effort,
+                 "system_prompt": r.system_prompt,
+                 "system_prompt_mode": r.system_prompt_mode}
                 for r in sched.registry.routes()
             ],
         })
@@ -194,6 +196,36 @@ def build_status_router(get_sched) -> APIRouter:
             "message": f"{route.name} 默认思考档位已设为 {route.reasoning_effort}",
             "model": route.name,
             "reasoning_effort": route.reasoning_effort,
+        })
+
+    @router.post("/api/models/{model}/system_prompt")
+    async def set_model_system_prompt(
+        model: str,
+        payload: dict = Body(...),
+        sched: Scheduler = Depends(check_token),
+    ) -> JSONResponse:
+        if "system_prompt" not in payload:
+            return JSONResponse(
+                {"ok": False, "message": "缺少 system_prompt"}, status_code=400)
+        text = payload.get("system_prompt") or ""
+        mode = payload.get("system_prompt_mode") or "missing"
+        try:
+            async with sched._registry_lock:
+                route = sched.registry.set_system_prompt(model, text, mode)
+        except UnknownModelError as exc:
+            return JSONResponse({"ok": False, "message": str(exc)}, status_code=404)
+        except ModelRouteError as exc:
+            return JSONResponse({"ok": False, "message": str(exc)}, status_code=503)
+        sched.lease.log(
+            "model_system_prompt",
+            f"{route.name} system_prompt {len(route.system_prompt)} 字 mode={route.system_prompt_mode}")
+        return JSONResponse({
+            "ok": True,
+            "message": (f"{route.name} 人设已保存（{len(route.system_prompt)} 字，"
+                        f"mode={route.system_prompt_mode}）"),
+            "model": route.name,
+            "system_prompt_mode": route.system_prompt_mode,
+            "chars": len(route.system_prompt),
         })
 
     # ---------------- 配方管理（用户第 8 条）----------------
@@ -471,6 +503,20 @@ async function setReasoning(model) {
   if (j.ok) drafts.delete(model);  // 只有服务端确认成功才收敛到服务器值
   refresh();
 }
+async function saveSystemPrompt(model) {
+  const ta = document.getElementById('sp-' + model);
+  const sel = document.getElementById('spm-' + model);
+  const r = await fetch(q(`/api/models/${encodeURIComponent(model)}/system_prompt`), {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      system_prompt: ta ? ta.value : '',
+      system_prompt_mode: sel ? sel.value : 'missing',
+    }),
+  });
+  const j = await r.json();
+  toast(j.message || (j.ok ? '已保存' : '保存失败'), j.ok);
+  if (j.ok) refresh();
+}
 async function loadLog(which) {
   const el = document.getElementById('clog');
   el.textContent = '加载中…';
@@ -563,7 +609,23 @@ async function refresh() {
             <select id="rs-${esc(m.id)}" onchange="draftReasoning(${esc(jsq(m.id))}, this.value)" style="background:#0d1117;color:#c9d1d9;border:1px solid #30363d;border-radius:6px;padding:5px 8px;margin-left:6px">${opts}</select>
           </label>
           <button class="g" onclick="setReasoning(${esc(jsq(m.id))})">保存档位</button>
-        </div></div>`;
+        </div>
+        <details style="margin-top:8px">
+          <summary class="muted">人设注入 ${(m.system_prompt || '').length
+            ? `<span class="pill info">${(m.system_prompt || '').length} 字 · ${esc(m.system_prompt_mode || 'missing')}</span>`
+            : '<span class="muted">未设置</span>'}</summary>
+          <textarea id="sp-${esc(m.id)}" rows="6" spellcheck="false"
+            style="width:100%;margin-top:6px;background:#0d1117;color:#c9d1d9;border:1px solid #30363d;border-radius:6px;padding:6px;font:12px/1.4 ui-monospace,monospace">${esc(m.system_prompt || '')}</textarea>
+          <div class="row">
+            <label class="muted">注入方式
+              <select id="spm-${esc(m.id)}" style="background:#0d1117;color:#c9d1d9;border:1px solid #30363d;border-radius:6px;padding:5px 8px;margin-left:6px">
+                <option value="missing" ${(m.system_prompt_mode || 'missing') === 'missing' ? 'selected' : ''}>仅缺 system 时插入</option>
+                <option value="always" ${(m.system_prompt_mode || '') === 'always' ? 'selected' : ''}>总是前置</option>
+              </select>
+            </label>
+            <button class="g" onclick="saveSystemPrompt(${esc(jsq(m.id))})">保存人设</button>
+          </div>
+        </details></div>`;
     }).join('')
     : `<span class="muted">注册表不可用：${esc(d.models && d.models.error || '空')}</span>`;
 

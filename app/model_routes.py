@@ -106,6 +106,10 @@ class ModelRoute:
     reasoning_effort: str = "low"
     # 客户端没显式给时补上的采样默认值（官方推荐值），见 SAMPLING_KEYS。
     sampling: dict[str, Any] = field(default_factory=dict)
+    # 路由级人设：作为第一条 system 消息注入（客户端已有 system 时默认不覆盖）。
+    system_prompt: str = ""
+    # missing = 只在客户端没给 system 时注入；always = 永远前置到已有 system 前面。
+    system_prompt_mode: str = "missing"
 
     @property
     def tokens(self) -> tuple[str, ...]:
@@ -180,6 +184,7 @@ class ModelRegistry:
 
         models: dict[str, ModelRoute] = {}
         all_recipes = recipes.load_all()
+        claimed: set[str] = set()  # 多个路由共用同一配方时，配方 alias 只归第一个声明者
         for name, raw in raw_models.items():
             if not isinstance(name, str) or not name:
                 raise ModelRouteError("models 的 key 必须是非空字符串")
@@ -202,8 +207,9 @@ class ModelRegistry:
                 raise ModelRouteError(f"模型 {name!r} 的 aliases 必须是非空字符串数组")
             aliases: list[str] = []
             for a in [*raw_aliases, rec.alias]:
-                if a and a != name and a not in aliases:
+                if a and a != name and a not in aliases and a not in claimed:
                     aliases.append(a)
+            claimed.update({name, *aliases})
             if "reasoning_effort" in raw and raw["reasoning_effort"] is None:
                 raise ModelRouteError(f"模型 {name!r} 的 reasoning_effort 不能为 null")
             try:
@@ -234,10 +240,18 @@ class ModelRegistry:
             if unknown:
                 raise ModelRouteError(
                     f"模型 {name!r} 的 sampling 含未知键: {sorted(unknown)}")
+            system_prompt = raw.get("system_prompt") or ""
+            if not isinstance(system_prompt, str):
+                raise ModelRouteError(f"模型 {name!r} 的 system_prompt 必须是字符串")
+            sp_mode = raw.get("system_prompt_mode") or "missing"
+            if sp_mode not in ("missing", "always"):
+                raise ModelRouteError(
+                    f"模型 {name!r} 的 system_prompt_mode 只能是 missing/always")
             models[name] = ModelRoute(
                 name=name, recipe=recipe_name, upstream_model=upstream,
                 aliases=tuple(aliases), reasoning_effort=effort,
-                sampling=sampling)
+                sampling=sampling,
+                system_prompt=system_prompt, system_prompt_mode=sp_mode)
 
         registry = cls(path, models, source="file")
         raw_default = data.get("default_model")
@@ -353,6 +367,8 @@ class ModelRegistry:
                 "upstream_model": route.upstream_model,
                 "aliases": list(route.aliases),
                 "reasoning_effort": route.reasoning_effort,
+                "system_prompt": route.system_prompt,
+                "system_prompt_mode": route.system_prompt_mode,
             })
         return {
             "object": "list",
@@ -375,6 +391,22 @@ class ModelRegistry:
             raise
         return new_route
 
+    def set_system_prompt(self, model: str, text: str, mode: str = "missing") -> ModelRoute:
+        route = self.resolve(model)
+        if not isinstance(text, str):
+            raise ModelRouteError("system_prompt 必须是字符串")
+        if mode not in ("missing", "always"):
+            raise ModelRouteError("system_prompt_mode 只能是 missing/always")
+        old_route = self.models[route.name]
+        new_route = replace(route, system_prompt=text, system_prompt_mode=mode)
+        self.models[route.name] = new_route
+        try:
+            self.save()
+        except Exception:
+            self.models[route.name] = old_route
+            raise
+        return new_route
+
     def save(self) -> None:
         if self.error:
             raise ModelRouteError(f"注册表处于错误状态，拒绝写入: {self.error}")
@@ -387,6 +419,10 @@ class ModelRegistry:
                     "upstream_model": r.upstream_model,
                     "aliases": list(r.aliases),
                     "reasoning_effort": r.reasoning_effort,
+                    **({"sampling": r.sampling} if r.sampling else {}),
+                    **({"system_prompt": r.system_prompt} if r.system_prompt else {}),
+                    **({"system_prompt_mode": r.system_prompt_mode}
+                       if r.system_prompt and r.system_prompt_mode != "missing" else {}),
                 }
                 for r in self.routes()
             },

@@ -48,6 +48,65 @@ INFERENCE_PREFIXES = (
 logger = logging.getLogger(__name__)
 
 
+def apply_system_prompt(path: str, payload: dict, route) -> str:
+    """把路由的 system_prompt 注入请求。返回 applied 状态，写进响应头便于排障。
+
+    - mode=missing（默认）：客户端已经给了 system 就不动，尊重客户端。
+    - mode=always：无论是谁给过 system，都把路由人设前置（用空行分隔）。
+    - OpenAI chat 用 messages[0] 的 system；`/v1/messages` 用顶层 system；
+      `/v1/responses` 用 instructions。
+    """
+    text = (getattr(route, "system_prompt", "") or "").strip()
+    if not text:
+        return "none"
+    mode = getattr(route, "system_prompt_mode", "missing") or "missing"
+    if path.startswith("/v1/messages"):
+        cur = payload.get("system")
+        if cur in (None, "", []):
+            payload["system"] = text
+            return "set"
+        if mode != "always":
+            return "kept"
+        if isinstance(cur, str):
+            payload["system"] = text + "\n\n" + cur
+        elif isinstance(cur, list):
+            payload["system"] = [{"type": "text", "text": text}] + cur
+        else:
+            payload["system"] = text
+        return "prepend"
+    if path.startswith("/v1/responses"):
+        cur = payload.get("instructions")
+        if not cur:
+            payload["instructions"] = text
+            return "set"
+        if mode != "always":
+            return "kept"
+        payload["instructions"] = text + "\n\n" + str(cur)
+        return "prepend"
+    msgs = payload.get("messages")
+    if not isinstance(msgs, list):
+        return "none"
+    has_system = any(
+        isinstance(m, dict) and m.get("role") in ("system", "developer")
+        for m in msgs
+    )
+    if not has_system:
+        payload["messages"] = [{"role": "system", "content": text}] + msgs
+        return "insert"
+    if mode != "always":
+        return "kept"
+    for m in msgs:
+        if not isinstance(m, dict) or m.get("role") not in ("system", "developer"):
+            continue
+        content = m.get("content")
+        if isinstance(content, str):
+            m["content"] = text + "\n\n" + content
+        elif isinstance(content, list):
+            content.insert(0, {"type": "text", "text": text})
+        return "prepend"
+    return "none"
+
+
 class _OwnedResponseStream(httpx.AsyncByteStream):
     """拥有 HTTPX 底层 byte stream 的唯一物理关闭任务。
 
@@ -404,6 +463,8 @@ def build_llama_router(get_sched) -> APIRouter:
 
         # 官方推荐采样参数：只补客户端没给的键，显式值优先。
         sampling_applied = apply_sampling(path, payload, route)
+        # 路由级人设：缺 system 时插一条（或 always 模式前置），OpenAI/Anthropic/Responses 三套协议都处理。
+        system_applied = apply_system_prompt(path, payload, route)
 
         # 上游只认该配方自己的 alias；把公开模型名稳定改写成 upstream_model。
         payload["model"] = route.upstream_model
@@ -416,6 +477,7 @@ def build_llama_router(get_sched) -> APIRouter:
             "X-Gpu-Gate-Reasoning": effective,
             "X-Gpu-Gate-Reasoning-Applied": applied,
             "X-Gpu-Gate-Sampling": ",".join(sampling_applied) or "none",
+            "X-Gpu-Gate-System-Prompt": system_applied,
         }
         if isinstance(requested, str) and requested and requested != route.name:
             gate_headers["X-Gpu-Gate-Requested-Model"] = requested

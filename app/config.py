@@ -100,6 +100,11 @@ class Config:
     # LLM 单 slot 排队上限：前面有长 SSE 时后来的请求不能无限等。
     llm_queue_timeout_sec: int = field(
         default_factory=lambda: _int("LLM_QUEUE_TIMEOUT_SEC", 300, 1))
+    # LLM 并行上限：目标模型已就绪时允许同时在途的请求数（对齐 Basalt 的 --max-running
+    # 槽位数）。默认 4 = Basalt 四槽；设 LLM_MAX_INFLIGHT=1 可退回旧的严格串行行为。
+    # 切换模型前仍会先排空在途请求。
+    llm_max_inflight: int = field(
+        default_factory=lambda: _int("LLM_MAX_INFLIGHT", 4, 1, 64))
     comfy_unload_window_sec: int = field(
         default_factory=lambda: _int("COMFY_UNLOAD_WINDOW_SEC", 20, MIN_UNLOAD_WINDOW_SEC))
     llama_load_timeout_sec: int = field(default_factory=lambda: _int("LLAMA_LOAD_TIMEOUT_SEC", 300, 30))

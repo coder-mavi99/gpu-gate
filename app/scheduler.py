@@ -186,6 +186,10 @@ class Scheduler:
         self._switch_lock = asyncio.Lock()
         self._llm_slot_lock = asyncio.Lock()
         self._slot_owner: asyncio.Task | None = None
+        # 并行闸门：模型已就绪时允许 N 路同时在途（LLM_MAX_INFLIGHT）。
+        # 需要切换模型时先排空（_serial_waiters > 0 期间不再放新请求进并行区）。
+        self._inflight = 0
+        self._serial_waiters = 0
         self._registry_lock = asyncio.Lock()
         self._llm_waiters = 0
         self._llm_wait_cancelled = False
@@ -912,54 +916,117 @@ class Scheduler:
         else:
             self._slot_owner = None
 
+    # ---------------- 并行闸门（LLM_MAX_INFLIGHT） ----------------
+
+    def _release_inflight(self) -> None:
+        self._inflight = max(0, self._inflight - 1)
+
+    def _pins_same_recipe(self, route: ModelRoute) -> bool:
+        """其它在途请求是否都属于同一配方（跨配方的请求必须先排空再切换）。"""
+        for pin in self._pins.values():
+            if pin.released or not pin.holds_slot:
+                continue
+            if pin.recipe != route.recipe:
+                return False
+        return True
+
+    async def _enter_parallel(self, route: ModelRoute, pin: RequestPin) -> bool:
+        """模型已就绪时占一个并行槽；不满足并行条件返回 False 交给慢路径。
+
+        asyncio 单线程：检查与自增之间没有 await，不存在竞态。
+        """
+        limit = max(1, int(self.cfg.llm_max_inflight))
+        if limit <= 1 or self._serial_waiters > 0 or self._comfy_waiters > 0:
+            return False
+        if not self._pins_same_recipe(route):
+            return False
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(1, self.cfg.llm_queue_timeout_sec)
+        while self._inflight >= limit:
+            if loop.time() >= deadline:
+                raise GpuBusy(
+                    f"LLM 并行槽位已满（{limit} 路），排队超过 "
+                    f"{self.cfg.llm_queue_timeout_sec}s", retry_after=30)
+            await asyncio.sleep(0.05)
+        self._inflight += 1
+        pin.holds_slot = True
+        pin.add_release(self._release_inflight)
+        self.lease.last_llm_activity = time.monotonic()
+        return True
+
+    async def _drain_inflight(self, timeout: int) -> None:
+        """切换模型前等在途请求自然结束；超时则 503，绝不拆正在生成的连接。"""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(1, timeout)
+        while self._inflight > 0:
+            if loop.time() >= deadline:
+                raise GpuBusy(
+                    f"等待 {self._inflight} 路在途请求结束超过 {timeout}s，"
+                    "拒绝在生成中拆模型", retry_after=30)
+            await asyncio.sleep(0.05)
+
     async def ensure_model_for_request(self, route: ModelRoute, pin: RequestPin) -> None:
-        """为一次推理请求串行排队并确保目标模型就绪。调用方已持有 pin。"""
+        """为一次推理请求排队并确保目标模型就绪。调用方已持有 pin。
+
+        两条路径：
+        - 快路径（LLM_MAX_INFLIGHT>1 且模型已就绪、在途 pin 同配方）：只占一个并行槽，
+          不碰 _llm_slot_lock —— Basalt 的 --max-running 槽位就是这样被喂满的。
+        - 慢路径：需要切换/等卡 → 先排空在途请求，再拿 _llm_slot_lock 串行完成切换。
+          锁只保护「确保就绪」这一段，拿到就绪后立即释放，后续请求可继续并行。
+        在途 pin 的 holds_slot=True 会继续阻止破坏性切换。
+        """
         # Comfy 已经有等待者时，新 LLM 让行，避免 LLM 持续来请求饿死 Comfy。
         if self._comfy_waiters > 0:
             raise GpuBusy(
                 "Comfy 正在等待 GPU，本轮 LLM 请求让行，请稍后重试", retry_after=30)
+        if self._model_ready(route) and await self._enter_parallel(route, pin):
+            return
+
+        self._serial_waiters += 1
         try:
-            await asyncio.wait_for(
-                self._llm_slot_lock.acquire(),
-                timeout=self.cfg.llm_queue_timeout_sec,
-            )
-            self._slot_owner = asyncio.current_task()
-            pin.holds_slot = True
-        except asyncio.TimeoutError as exc:
-            raise GpuBusy(
-                f"LLM 单 slot 排队超过 {self.cfg.llm_queue_timeout_sec}s",
-                retry_after=60,
-            ) from exc
-        except asyncio.CancelledError:
-            # wait_for 在 acquire 刚成功、还没返回的边界被取消时，锁可能已被拿走；
-            # 若没有别的 owner 记录，说明是本次 acquire，必须释放，避免幽灵锁。
-            if self._llm_slot_lock.locked() and self._slot_owner is None:
-                self._llm_slot_lock.release()
-            raise
-        pin.add_release(self._release_slot_lock)
-        try:
-            if not (self.lease.state is State.LLAMA_HOME
-                    and not self.probe.llama_container_running
-                    and self.docker is not None):
-                await self.acquire_for_llm()
-            # 上一个响应刚结束/外部状态变化时，旧 probe 可能仍显示 inferring，
-            # 会让 A→B 的第一次切换被误拒。有 Docker 管理能力时在 slot 内刷新一次。
-            if self.docker is not None:
-                await self._refresh_for_action()
-                if not self.probe.docker_known:
+            await self._drain_inflight(self.cfg.llm_queue_timeout_sec)
+            try:
+                await asyncio.wait_for(
+                    self._llm_slot_lock.acquire(),
+                    timeout=self.cfg.llm_queue_timeout_sec,
+                )
+                self._slot_owner = asyncio.current_task()
+                pin.holds_slot = True
+            except asyncio.TimeoutError as exc:
+                raise GpuBusy(
+                    f"LLM 单 slot 排队超过 {self.cfg.llm_queue_timeout_sec}s",
+                    retry_after=60,
+                ) from exc
+            except asyncio.CancelledError:
+                # wait_for 在 acquire 刚成功、还没返回的边界被取消时，锁可能已被拿走；
+                # 若没有别的 owner 记录，说明是本次 acquire，必须释放，避免幽灵锁。
+                if self._llm_slot_lock.locked() and self._slot_owner is None:
+                    self._llm_slot_lock.release()
+                raise
+            try:
+                if not (self.lease.state is State.LLAMA_HOME
+                        and not self.probe.llama_container_running
+                        and self.docker is not None):
+                    await self.acquire_for_llm()
+                # 上一个响应刚结束/外部状态变化时，旧 probe 可能仍显示 inferring，
+                # 会让 A→B 的第一次切换被误拒。有 Docker 管理能力时在 slot 内刷新一次。
+                if self.docker is not None:
+                    await self._refresh_for_action()
+                    if not self.probe.docker_known:
+                        raise ModelUnavailable(
+                            "Docker 容器事实未知，拒绝自动模型切换: "
+                            f"{self.probe.docker_error}")
+                if not self._model_ready(route):
+                    await self.switch_model(route)
+                if not self._model_ready(route):
                     raise ModelUnavailable(
-                        "Docker 容器事实未知，拒绝自动模型切换: "
-                        f"{self.probe.docker_error}")
-            if not self._model_ready(route):
-                await self.switch_model(route)
-            if not self._model_ready(route):
-                raise ModelUnavailable(
-                    f"模型 {route.name!r} 未就绪（活动配方={self.lease.active_recipe!r}, "
-                    f"状态={self.lease.state.value}）")
-        except BaseException:
-            # 路由层会 release pin（从而释放 slot）；这里不提前释放，避免
-            # 失败响应还没返回就被下一次切换抢走状态。
-            raise
+                        f"模型 {route.name!r} 未就绪（活动配方={self.lease.active_recipe!r}, "
+                        f"状态={self.lease.state.value}）")
+            finally:
+                # 只保护「确保就绪」：立即放锁，让后续请求能并行进来（pin 仍挡切换）。
+                self._release_slot_lock()
+        finally:
+            self._serial_waiters = max(0, self._serial_waiters - 1)
 
     async def switch_model(self, route: ModelRoute) -> None:
         """把单 slot 后端切到目标配方。请求取消不打断已开始的切换。"""
@@ -1892,6 +1959,11 @@ class Scheduler:
                     self._record_switch("autostart", t0, False, notes + [end_reason])
                     failed_recorded = True
                     return
+                # 自动拉起没有 route 侧 pin，candidate.set_active 往往是 False；
+                # 不显式回填就会 active_recipe='' + 容器在跑 → 身份不一致 → FAULT。
+                if self.lease.active_recipe != name:
+                    self.lease.active_recipe = name
+                    self.lease.log("autostart", f"active_recipe 回填为 {name}")
                 end_reason = "自动拉起 llama 已就绪"
             except asyncio.CancelledError:
                 end_reason = "自动拉起 llama 被取消"
