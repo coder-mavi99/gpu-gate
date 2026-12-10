@@ -56,6 +56,20 @@ def upstream_url(upstream_base: str, request: Request) -> str:
     return upstream_base.rstrip("/") + raw_path_and_query(request)
 
 
+def has_dot_segment(path: str) -> bool:
+    """路径里出现 `..` 段即判定为穿越尝试。
+
+    catch-all 会把 /v1/../slots 这类路径透传给上游的非 /v1 管理端点：
+    Cloudflare ingress 只按**原始 URI** 匹配前缀，而 httpx 会规范化 `..`，
+    结果是「边缘看着像 /v1，源站收到 /slots」。
+    这里在 Starlette 解码后的 path 上判断，并把编码残留（%2e / %2f / %5c）
+    与矩阵参数（`..;`）一起归一，避免换个写法就绕过。
+    """
+    p = path.lower().replace("%2e", ".").replace("%2f", "/").replace("%5c", "/")
+    p = p.replace("\\", "/")
+    return any(seg.split(";", 1)[0] == ".." for seg in p.split("/"))
+
+
 def forward_request_headers(request: Request, upstream_base: str) -> list[tuple[str, str]]:
     """请求方向：只重写 Host，其余原样转发。
 

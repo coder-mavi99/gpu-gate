@@ -367,8 +367,8 @@ class ModelRegistry:
                 "upstream_model": route.upstream_model,
                 "aliases": list(route.aliases),
                 "reasoning_effort": route.reasoning_effort,
-                "system_prompt": route.system_prompt,
-                "system_prompt_mode": route.system_prompt_mode,
+                # 人设（system_prompt / system_prompt_mode）只在管理面
+                # /api/models 暴露；公网 /v1/models 绝不能吐。
             })
         return {
             "object": "list",

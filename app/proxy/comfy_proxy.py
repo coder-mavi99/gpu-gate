@@ -27,7 +27,8 @@ from starlette.websockets import WebSocketDisconnect
 
 from ..scheduler import Scheduler
 from .core import (
-    forward_request_headers, response_headers, upstream_url, websocket_headers,
+    forward_request_headers, has_dot_segment, response_headers, upstream_url,
+    websocket_headers,
 )
 from .responses import raw_response, raw_streaming_response
 
@@ -76,6 +77,16 @@ def build_comfy_router(get_sched) -> APIRouter:
     async def comfy_proxy(request: Request, full_path: str) -> Response:
         sched: Scheduler = get_sched()
         path = "/" + full_path if not full_path.startswith("/") else full_path
+
+        # 同 llama 侧：catch-all 不允许 `..` 段（ComfyUI 的 /view 等端点
+        # 只做相对 output 目录的校验，不能指望它兜住任意穿越）。
+        if has_dot_segment(path):
+            sched.lease.log("invalid_path", f"拒绝穿越路径(comfy): {path[:200]}")
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"type": "invalid_path",
+                                   "message": "路径不允许包含 .. 段"}},
+            )
 
         # 先 drain 请求体：流式响应前不读 body 会触发 TCP RST 丢尾部
         body = await request.body()

@@ -29,7 +29,7 @@ from ..model_routes import (
 )
 from ..reasoning import apply_reasoning, apply_sampling, reasoning_applied
 from ..scheduler import GpuBusy, ModelUnavailable, Scheduler
-from .core import forward_request_headers, response_headers, upstream_url
+from .core import forward_request_headers, has_dot_segment, response_headers, upstream_url
 from .responses import raw_response, raw_streaming_response
 
 # llama.cpp 官方保证这些端点不重置 idle 计时、不触发模型重载，
@@ -392,6 +392,13 @@ def build_llama_router(get_sched) -> APIRouter:
     async def llama_proxy(request: Request, full_path: str) -> Response:
         sched: Scheduler = get_sched()
         path = "/" + full_path if not full_path.startswith("/") else full_path
+
+        # 安全边界：catch-all 绝不能把 `..` 透传给上游管理端点。
+        # 公网 ingress 只看原始 URI，gate 是唯一能兜住这一层的地方。
+        if has_dot_segment(path):
+            sched.lease.log("invalid_path", f"拒绝穿越路径: {path[:200]}")
+            return _error_response(
+                sched, 400, "路径不允许包含 .. 段", "invalid_path", param="path")
 
         # 关键：任何情况下都先 drain 请求体。
         # 流式响应前不读 body → 关连接时 TCP RST → mitm 丢响应尾部。
