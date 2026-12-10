@@ -1,0 +1,6 @@
+# 固定版本：这一组在作者环境里跑过完整测试套件。
+# 升级前先跑 pytest，别让镜像跑没测过的组合。
+fastapi==0.141.1
+uvicorn[standard]==0.52.4
+httpx==0.28.1
+websockets==17.1
