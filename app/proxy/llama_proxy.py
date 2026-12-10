@@ -10,7 +10,7 @@
 2. **GPU 忙时快速 503 而非傻等**
    客户端 的 fallback 只在 429/500/502/503 且重试耗尽后触发。
    宁可 45 秒后 503 让它走云端，也不要阻塞到 stale_timeout 被判死链。
-   注意：客户端 侧务必配 retry_count: 0，否则等待时间会被重试乘几倍。
+   注意：客户端侧务必配 retry_count: 0，否则等待时间会被重试乘几倍。
 """
 from __future__ import annotations
 

@@ -90,7 +90,7 @@ class Config:
     comfy_acquire_timeout_sec: int = field(
         default_factory=lambda: _int("COMFY_ACQUIRE_TIMEOUT_SEC", 600, 10))
     # LLM 等卡上限（Comfy 真在跑任务时）：等多久都没用（400s 图 / 30min 视频），
-    # 短超时 → 立刻 503 让 客户端 fallback 云端。
+    # 短超时 → 立刻 503 让客户端 fallback 云端。
     # 未显式设置时沿用旧的 LLM_WAIT_TIMEOUT_SEC，避免升级后行为突变。
     llm_wait_busy_sec: int = field(default_factory=lambda: _int(
         "LLM_WAIT_BUSY_SEC", _int("LLM_WAIT_TIMEOUT_SEC", 20, 1), 1))
@@ -147,7 +147,7 @@ class Config:
         if self.llm_wait_grace_sec > 300:
             warns.append(
                 f"LLM_WAIT_GRACE_SEC={self.llm_wait_grace_sec} 偏大："
-                "客户端 侧可能先判 stale，建议 <= 300 并确保 retry_count: 0")
+                "客户端侧可能先判 stale，建议 <= 300 并确保 retry_count: 0")
         if self.llm_wait_busy_sec > 60:
             warns.append(
                 f"LLM_WAIT_BUSY_SEC={self.llm_wait_busy_sec} 偏大："
