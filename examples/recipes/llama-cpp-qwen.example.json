@@ -1,0 +1,5 @@
+{
+  "name": "llama-cpp-qwen",
+  "alias": "qwen-upstream-alias",
+  "command": "docker run -d --name llama-internal --gpus all --network gpu-net -v /srv/models:/models:ro -p 8080:8080 ghcr.io/ggml-org/llama.cpp:server -m /models/qwen.gguf --host 0.0.0.0 --port 8080 -c 32768 -ngl 99 --alias qwen-upstream-alias"
+}

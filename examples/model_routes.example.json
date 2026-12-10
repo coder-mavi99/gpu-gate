@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "default_model": "chat",
+  "models": {
+    "chat": {
+      "recipe": "llama-cpp-qwen",
+      "upstream_model": "qwen-upstream-alias",
+      "aliases": ["qwen", "local-chat"],
+      "reasoning_effort": "medium",
+      "sampling": {"temperature": 0.9, "top_p": 0.95, "top_k": 20}
+    },
+    "chat-persona": {
+      "recipe": "llama-cpp-qwen",
+      "upstream_model": "qwen-upstream-alias",
+      "aliases": ["persona"],
+      "reasoning_effort": "medium",
+      "system_prompt": "你叫小七，说话干脆，先给结论再给理由。",
+      "system_prompt_mode": "always"
+    }
+  }
+}
