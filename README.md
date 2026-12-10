@@ -29,6 +29,9 @@ ComfyUI 客户端 ──► :18188  /prompt …（提交前必须拿到卡；lla
 - **路由级人设**：`system_prompt` + `system_prompt_mode`（`missing` | `always`），
   对 OpenAI chat / Anthropic messages / Responses 三种协议分别注入，响应头 `X-Gpu-Gate-System-Prompt`
   给出 `insert/set/prepend/kept/none`。
+- **参数兜底**：下游传了引擎不支持的参数（典型：多槽引擎上的 `logit_bias`）时，非空值先删再转发，
+  响应头 `X-Gpu-Gate-Dropped` 列出实际丢弃项，状态页留一条 `param_dropped` 事件。
+  空值/`null` 不算请求该参数，原样放行。
 - **并行槽位**（`LLM_MAX_INFLIGHT`，默认 4）：模型已就绪时允许多路同时在途，喂满后端的批处理槽；
   需要切换模型时先**排空**在途请求再动手，绝不拆正在生成的连接。
 - **抢卡公平性**：ComfyUI 有等待者时 LLM 让路；LLM 推理中 ComfyUI 提交直接 503，不打断生成。
@@ -76,6 +79,7 @@ docker logs gpu-gate | grep '状态页 token'
 | `STATUS_TOKEN` | 随机 | 状态页/API token；不设则随机并打印 |
 | `COMFY_ADMIN_TOKEN_FILE` | — | ComfyUI admin JWT 文件（只读挂载） |
 | `LLM_MAX_INFLIGHT` | `4` | 已就绪时允许的同时在途请求数；`1` = 严格串行 |
+| `STRIP_PARAMS` | `logit_bias` | 下游传了但引擎不支持的参数：非空时先删再转发（空值/`null` 原样放行）。被删的名字回在 `X-Gpu-Gate-Dropped`；设空串关闭 |
 | `LLM_QUEUE_TIMEOUT_SEC` | `300` | 排队/排空上限，超时 503 |
 | `LLM_WAIT_BUSY_SEC` / `LLM_WAIT_GRACE_SEC` | `20` / `120` | 等 Comfy 让卡的预算（真忙 / 宽限期） |
 | `SWITCH_TIMEOUT_SEC` | `180` | 一次切换（停→起→探活）的上限 |

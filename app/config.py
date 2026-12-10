@@ -20,6 +20,12 @@ def _str(name: str, default: str) -> str:
     return os.environ.get(name, default).strip()
 
 
+def _csv(name: str, default: str) -> tuple[str, ...]:
+    """逗号分隔的字符串列表；空串表示空列表（用于关闭某个行为）。"""
+    raw = os.environ.get(name, default)
+    return tuple(part.strip() for part in raw.split(",") if part.strip())
+
+
 def _int(name: str, default: int, lo: int | None = None, hi: int | None = None) -> int:
     raw = os.environ.get(name)
     if raw is None or not raw.strip():
@@ -118,6 +124,11 @@ class Config:
     ram_free_mb_for_comfy: int = field(default_factory=lambda: _int("RAM_FREE_MB_FOR_COMFY", 20480, 0))
 
     # ---- 行为开关 ----
+    # 下游传了、但当前引擎不支持的参数：非空时先删再转发，空值（None/{}）原样放行。
+    # 多槽引擎没有逐 slot 的 logit_bias 实现，非空值会被拒：
+    #   "logit_bias: not supported beside other slots on this model"
+    # 响应头 X-Gpu-Gate-Dropped 列出实际丢弃的参数；STRIP_PARAMS="" 可整体关闭。
+    strip_params: tuple[str, ...] = field(default_factory=lambda: _csv("STRIP_PARAMS", "logit_bias"))
     allow_docker_restart: bool = field(default_factory=lambda: _bool("ALLOW_DOCKER_RESTART", True))
     default_recipe: str = field(default_factory=lambda: _str("DEFAULT_LLAMA_RECIPE", "qwen3.8-27b"))
     autostart_llama: bool = field(default_factory=lambda: _bool("AUTOSTART_LLAMA", True))

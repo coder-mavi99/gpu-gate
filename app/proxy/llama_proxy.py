@@ -107,6 +107,27 @@ def apply_system_prompt(path: str, payload: dict, route) -> str:
     return "none"
 
 
+def strip_unsupported(payload: dict, names) -> list[str]:
+    """删掉下游传了但当前引擎不支持的参数，返回被删的名单。
+
+    只删「非空」值：None / {} / [] / "" 不算请求该参数 —— 多槽引擎对空
+    logit_bias 是接受的（实测 200），删掉反而盖住客户端的显式语义。
+    被删的名字写进 X-Gpu-Gate-Dropped 响应头，便于下游定位。
+    """
+    dropped: list[str] = []
+    for name in names or ():
+        if name not in payload:
+            continue
+        value = payload[name]
+        if value is None:
+            continue
+        if isinstance(value, (dict, list, str)) and len(value) == 0:
+            continue
+        payload.pop(name, None)
+        dropped.append(name)
+    return dropped
+
+
 class _OwnedResponseStream(httpx.AsyncByteStream):
     """拥有 HTTPX 底层 byte stream 的唯一物理关闭任务。
 
@@ -465,6 +486,11 @@ def build_llama_router(get_sched) -> APIRouter:
         sampling_applied = apply_sampling(path, payload, route)
         # 路由级人设：缺 system 时插一条（或 always 模式前置），OpenAI/Anthropic/Responses 三套协议都处理。
         system_applied = apply_system_prompt(path, payload, route)
+        # 下游传了、当前引擎不支持的参数（典型：多槽下的 logit_bias）：非空就删，
+        # 否则整条请求会被上游 400 掉。删了什么由 X-Gpu-Gate-Dropped 告诉下游。
+        dropped = strip_unsupported(payload, sched.cfg.strip_params)
+        if dropped:
+            sched.lease.log("param_dropped", f"{path} dropped={','.join(dropped)}")
 
         # 上游只认该配方自己的 alias；把公开模型名稳定改写成 upstream_model。
         payload["model"] = route.upstream_model
@@ -478,6 +504,7 @@ def build_llama_router(get_sched) -> APIRouter:
             "X-Gpu-Gate-Reasoning-Applied": applied,
             "X-Gpu-Gate-Sampling": ",".join(sampling_applied) or "none",
             "X-Gpu-Gate-System-Prompt": system_applied,
+            "X-Gpu-Gate-Dropped": ",".join(dropped) or "none",
         }
         if isinstance(requested, str) and requested and requested != route.name:
             gate_headers["X-Gpu-Gate-Requested-Model"] = requested

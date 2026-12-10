@@ -46,3 +46,7 @@ curl -s "$G/api/logs?which=gate&lines=200&token=$T" | jq -r .text
    客户端应重试而不是当故障。
 4. **后端自己的 Host 校验**：某些推理服务只接受特定 Host 头，经 gate 转发时要在后端放宽（例如 `--allowed-host`），
    否则探活 403 → 判未就绪 → FAULT。
+5. **多槽引擎不支持 `logit_bias`**：Basalt `--max-running>1` 时，非空 `logit_bias` 会被引擎以
+   `logit_bias: not supported beside other slots on this model` 拒掉（该版本没有逐 slot 偏置实现，
+   `info["slot_bias"]` 从未被赋值）。gate 默认把它剥掉并回 `X-Gpu-Gate-Dropped: logit_bias`；
+   要让客户端自己感知，可把 `STRIP_PARAMS` 设空，让 400 透传。
