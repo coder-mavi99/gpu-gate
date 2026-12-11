@@ -26,8 +26,7 @@ from .state import State
 def build_status_router(get_sched) -> APIRouter:
     router = APIRouter()
 
-    def check_token(request: Request, token: str = Query(default="")) -> Scheduler:
-        sched: Scheduler = get_sched()
+    def _supplied(request: Request, token: str) -> str:
         supplied = (
             token
             or request.headers.get("x-gate-token", "")
@@ -36,8 +35,30 @@ def build_status_router(get_sched) -> APIRouter:
         auth = request.headers.get("authorization", "")
         if not supplied and auth.startswith("Bearer "):
             supplied = auth[7:]
-        if supplied != sched.cfg.status_token:
+        return supplied
+
+    def check_token(request: Request, token: str = Query(default="")) -> Scheduler:
+        sched: Scheduler = get_sched()
+        if _supplied(request, token) != sched.cfg.status_token:
             raise HTTPException(status_code=401, detail="状态页 token 无效")
+        return sched
+
+    def check_persona_token(
+        request: Request, token: str = Query(default="")
+    ) -> Scheduler:
+        """人设编辑器专用：STATUS_TOKEN 或 PERSONA_TOKEN 都收。
+
+        PERSONA_TOKEN 只能读路由表、改 system_prompt —— 碰不到配方、
+        force-return、clear-fault 这些（那些要 STATUS_TOKEN）。所以可以
+        把它交给外部编辑器，泄露上限是「人设被改坏」，而不是「宿主 root」。
+        """
+        sched: Scheduler = get_sched()
+        supplied = _supplied(request, token)
+        allowed = {sched.cfg.status_token}
+        if sched.cfg.persona_token:
+            allowed.add(sched.cfg.persona_token)
+        if supplied not in allowed:
+            raise HTTPException(status_code=401, detail="人设 token 无效")
         return sched
 
     # ---------------- 只读 ----------------
@@ -152,7 +173,7 @@ def build_status_router(get_sched) -> APIRouter:
     # ---------------- 模型与思考档位 ----------------
 
     @router.get("/api/models")
-    async def api_models(sched: Scheduler = Depends(check_token)) -> JSONResponse:
+    async def api_models(sched: Scheduler = Depends(check_persona_token)) -> JSONResponse:
         return JSONResponse({
             "ok": sched.registry.ok,
             "source": sched.registry.source,
@@ -204,7 +225,7 @@ def build_status_router(get_sched) -> APIRouter:
     async def set_model_system_prompt(
         model: str,
         payload: dict = Body(...),
-        sched: Scheduler = Depends(check_token),
+        sched: Scheduler = Depends(check_persona_token),
     ) -> JSONResponse:
         if "system_prompt" not in payload:
             return JSONResponse(
@@ -505,6 +526,10 @@ async function setReasoning(model) {
   if (j.ok) drafts.delete(model);  // 只有服务端确认成功才收敛到服务器值
   refresh();
 }
+function spCount(model, len) {
+  const el = document.getElementById('spc-' + model);
+  if (el) el.textContent = (len || 0) + ' 字';
+}
 async function saveSystemPrompt(model) {
   const ta = document.getElementById('sp-' + model);
   const sel = document.getElementById('spm-' + model);
@@ -596,6 +621,14 @@ async function refresh() {
     + (l.error ? kv('错误', esc(l.error)) : '')
   ) : '—';
 
+  // 正在编辑人设时绝不重建 models 区块：否则光标、未保存的输入、details
+  // 展开状态每 2 秒被 innerHTML 覆盖一次，等于没法打字。
+  const editing = document.activeElement;
+  const typing = !!editing && editing.tagName === 'TEXTAREA'
+    && (editing.id || '').indexOf('sp-') === 0;
+  if (typing) {
+    spCount(editing.id.slice(3), editing.value.length);
+  } else {
   const M = (d.models && d.models.items) || [];
   document.getElementById('models').innerHTML = M.length
     ? M.map(m => {
@@ -612,13 +645,16 @@ async function refresh() {
           </label>
           <button class="g" onclick="setReasoning(${esc(jsq(m.id))})">保存档位</button>
         </div>
-        <details style="margin-top:8px">
+        <details style="margin-top:8px" ${(m.system_prompt || '').length ? 'open' : ''}>
           <summary class="muted">人设注入 ${(m.system_prompt || '').length
             ? `<span class="pill info">${(m.system_prompt || '').length} 字 · ${esc(m.system_prompt_mode || 'missing')}</span>`
             : '<span class="muted">未设置</span>'}</summary>
-          <textarea id="sp-${esc(m.id)}" rows="6" spellcheck="false"
-            style="width:100%;margin-top:6px;background:#0d1117;color:#c9d1d9;border:1px solid #30363d;border-radius:6px;padding:6px;font:12px/1.4 ui-monospace,monospace">${esc(m.system_prompt || '')}</textarea>
+          <textarea id="sp-${esc(m.id)}" rows="14" spellcheck="false"
+            oninput="spCount(${esc(jsq(m.id))}, this.value.length)"
+            placeholder="把带 &lt;claude_persona&gt;…&lt;/claude_persona&gt; 的整段原样粘进来"
+            style="width:100%;margin-top:6px;background:#0d1117;color:#c9d1d9;border:1px solid #30363d;border-radius:6px;padding:6px;font:12px/1.4 ui-monospace,monospace;resize:vertical">${esc(m.system_prompt || '')}</textarea>
           <div class="row">
+            <span class="muted" id="spc-${esc(m.id)}">${(m.system_prompt || '').length} 字</span>
             <label class="muted">注入方式
               <select id="spm-${esc(m.id)}" style="background:#0d1117;color:#c9d1d9;border:1px solid #30363d;border-radius:6px;padding:5px 8px;margin-left:6px">
                 <option value="missing" ${(m.system_prompt_mode || 'missing') === 'missing' ? 'selected' : ''}>仅缺 system 时插入</option>
@@ -630,6 +666,7 @@ async function refresh() {
         </details></div>`;
     }).join('')
     : `<span class="muted">注册表不可用：${esc(d.models && d.models.error || '空')}</span>`;
+  }
 
   const R = d.recipes || {};
   document.getElementById('recipes').innerHTML = Object.keys(R).length

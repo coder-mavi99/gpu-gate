@@ -15,6 +15,9 @@ from dataclasses import dataclass, field
 # 所以 /free 返回 200 后显存最坏 10 秒才掉。留 5 秒余量。
 MIN_UNLOAD_WINDOW_SEC = 15
 
+# 人设 token 的落盘位置：容器内 /data 是 gate 的持久卷（宿主 /data/gpu-gate）。
+PERSONA_TOKEN_PATH = "/data/persona_token.txt"
+
 
 def _str(name: str, default: str) -> str:
     return os.environ.get(name, default).strip()
@@ -59,6 +62,15 @@ def _token_from_file_or_env(env_name: str, file_env: str) -> str:
         except OSError as exc:
             raise ValueError(f"{file_env}={path} 读取失败: {exc}") from exc
     return os.environ.get(env_name, "").strip()
+
+
+def _optional_file(path: str) -> str:
+    """可选的 token 文件：不存在/读不了就当没配（不抛错）。"""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.readline().strip()
+    except OSError:
+        return ""
 
 
 @dataclass(frozen=True)
@@ -138,6 +150,13 @@ class Config:
     # ---- 状态页 ----
     # 默认随机 token：宁可你去日志里翻，也不要裸奔（gate 挂 docker.sock = 宿主 root 等价）。
     status_token: str = field(default_factory=lambda: _str("STATUS_TOKEN", "") or secrets.token_urlsafe(24))
+    # 窄权限 token：只能读路由表 + 改人设（/api/models*），碰不到配方/GPU/容器。
+    # 给外部编辑器（Gemini 之类）用。留空 = 只接受 status_token。
+    # 来源优先级：PERSONA_TOKEN 环境变量 → PERSONA_TOKEN_FILE → /data/persona_token.txt。
+    persona_token: str = field(default_factory=lambda: (
+        _token_from_file_or_env("PERSONA_TOKEN", "PERSONA_TOKEN_FILE")
+        or _optional_file(PERSONA_TOKEN_PATH)
+    ))
     log_ring_size: int = field(default_factory=lambda: _int("LOG_RING_SIZE", 300, 10))
 
     # ---- 路径 ----
