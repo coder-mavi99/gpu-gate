@@ -32,7 +32,7 @@
 ### 改人设
 
 ```bash
-curl -X POST "http://<gate>:18180/api/models/qwen4-unbound-claude/system_prompt" \
+curl -X POST "http://<gate>:<status-port>/api/models/<model-id>/system_prompt" \
   -H "content-type: application/json" \
   -d '{"system_prompt":"<claude_persona>…</claude_persona>","system_prompt_mode":"always"}'
 ```
