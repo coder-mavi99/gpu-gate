@@ -63,6 +63,23 @@ class LlamaBackend:
         self.base = base_url.rstrip("/")
         self.timeout = timeout
 
+    @staticmethod
+    def _health_says_loading(resp: httpx.Response) -> bool:
+        """200 也可能没就绪：Basalt 在加载模型时同样回 200。
+
+        它把真实状态放在 JSON 的 loaded/loading/percent 里
+        （llama.cpp 没有这些字段，保持「200 = 就绪」的老语义）。
+        """
+        try:
+            data = resp.json()
+        except (ValueError, TypeError):
+            return False
+        if not isinstance(data, dict):
+            return False
+        if "loaded" not in data and "loading" not in data:
+            return False
+        return (not data.get("loaded")) or bool(data.get("loading"))
+
     async def status(
         self,
         client: httpx.AsyncClient,
@@ -75,6 +92,10 @@ class LlamaBackend:
             return st
 
         # /health：503 = 加载中（模型可能要 30-90 秒），200 = 就绪
+        # 注意：llama.cpp 用 503 表达「加载中」，但 Basalt 在模型加载期间
+        # 同样返回 200，只把真实状态放在 JSON 的 loaded/loading/percent 里。
+        # 只看状态码会把「进程起来了但模型还没加载完」当成就绪，随后 /props
+        # 的 model_alias 是空串，身份校验判「不符」→ 整轮切换失败 → FAULT。
         try:
             resp = await client.get(f"{self.base}/health", timeout=self.timeout)
             st.reachable = True
@@ -82,6 +103,9 @@ class LlamaBackend:
                 st.loading = True
             elif resp.status_code == 200:
                 st.healthy = True
+                if self._health_says_loading(resp):
+                    st.healthy = False
+                    st.loading = True
             else:
                 st.error = f"/health HTTP {resp.status_code}"
         except httpx.HTTPError as exc:
@@ -302,8 +326,17 @@ class LlamaBackend:
             try:
                 resp = await client.get(f"{self.base}/health", timeout=self.timeout)
                 if resp.status_code == 200:
-                    return True, "healthy"
-                last = f"/health HTTP {resp.status_code}"
+                    if not self._health_says_loading(resp):
+                        return True, "healthy"
+                    try:
+                        h = resp.json()
+                    except (ValueError, TypeError):
+                        h = {}
+                    last = (f"/health 200 但模型未就绪 "
+                            f"loaded={h.get('loaded')} loading={h.get('loading')} "
+                            f"percent={h.get('percent')}")
+                else:
+                    last = f"/health HTTP {resp.status_code}"
             except httpx.HTTPError as exc:
                 last = f"{type(exc).__name__}: {exc}"
             if on_progress:
