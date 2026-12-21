@@ -31,6 +31,14 @@ from .model_routes import (
 from .recipes import Recipe, RecipeStore, build_docker_args
 
 
+# Basalt 的 Python HTTP wrapper 在引擎子进程死亡后不会退出：
+# /health 仍 200 但 loaded=false/loading=false，/props 503。gate 只看到
+# “容器在跑”就会一直判它“正在推理”，永远拒绝拆模型。连续确认这个签名
+# 达到该秒数且当前没有在途 pin，就重启 llama 容器恢复。
+LLAMA_DEAD_RECOVER_SEC = 20.0
+LLAMA_DEAD_RECOVER_COOLDOWN_SEC = 120.0
+
+
 class GpuBusy(RuntimeError):
     """GPU 被对方占用且等待超时。调用方应回 503 让 客户端 fallback。"""
 
@@ -198,6 +206,8 @@ class Scheduler:
         self._comfy_reservations = 0
         self._model_switch_task: asyncio.Task | None = None
         self._switch_target: str = ""
+        self._llama_dead_since: float | None = None
+        self._llama_dead_cooldown_until: float = 0.0
         self.probe = Probe()
         # 事实观察代际：每次 refresh/recover 开始先占一个序号；只有最新序号
         # 才有权发布事实/身份。旧观察无论成功、unknown、异常或取消，迟到时
@@ -825,6 +835,25 @@ class Scheduler:
         # 必须是该路由声明的 upstream 身份，不能因为同 recipe 的另一个别名
         # 就认为目标模型已就绪（否则会把 A 的响应当 B）。
         return llama.alias == route.upstream_model
+
+    def _llama_engine_dead(self) -> bool:
+        """容器还在跑，但 Basalt 引擎子进程已经退出（wrapper 仍在应答）。
+
+        判据来自 wrapper 自己的字段：/health 200 且 loaded=false、loading=false
+        （加载中 loading=true，不算），同时 /props 503（引擎未运行）。
+        不能只看 /health 状态码：Basalt 加载期间和引擎死亡后都回 200。
+        """
+        llama = self.probe.llama
+        return bool(
+            self.probe.docker_known
+            and self.probe.llama_container_running
+            and llama is not None
+            and llama.reachable
+            and not llama.healthy
+            and llama.health_loaded is False
+            and llama.health_loading is False
+            and not llama.props_ok
+        )
 
     def _pins_allow_destructive_switch(
         self, route: ModelRoute | None = None, *,
@@ -1833,6 +1862,32 @@ class Scheduler:
         self.lease.log("switch", f"{kind} {'成功' if ok else '失败'} "
                                  f"({entry['elapsed_sec']}s): {'; '.join(notes)[:300]}")
 
+    async def _recover_dead_llama(self) -> None:
+        """死引擎自动恢复：容器仍在运行但引擎子进程已退出 → 重启容器。
+
+        不迁租约状态（重启后仍是 LLAMA_HOME / 同一 active_recipe），失败也只记日志，
+        冷却期后重试；不在 Comfy 持卡阶段运行（调用方限定 LLAMA_HOME）。
+        """
+        if self.docker is None:
+            return
+        async with self._switch_lock:
+            if self.lease.state is not State.LLAMA_HOME or self.has_active_pins:
+                return
+            await self._refresh_for_action()
+            if self.lease.state is not State.LLAMA_HOME or self.has_active_pins:
+                return
+            if not self._llama_engine_dead():
+                self._llama_dead_since = None
+                return
+            self.lease.log("llama_dead", "自动 docker restart llama-internal 恢复死引擎")
+            ok, msg = await self.docker.restart(self.cfg.llama_container, grace_sec=10)
+            self.lease.log(
+                "llama_dead",
+                f"重启 {self.cfg.llama_container}: {'成功' if ok else '失败'}: {msg}")
+            self._llama_dead_since = None
+            self._llama_dead_cooldown_until = (
+                time.monotonic() + LLAMA_DEAD_RECOVER_COOLDOWN_SEC)
+
     # ---------------- 后台主循环 ----------------
 
     async def tick(self) -> None:
@@ -1855,6 +1910,9 @@ class Scheduler:
         if st is State.FAULT:
             return   # 需要人工或显式恢复动作
 
+        if st is not State.LLAMA_HOME:
+            self._llama_dead_since = None
+
         if st is State.LLAMA_HOME:
             # 手动 Activate 在忙时只登记 requested；空闲后由 tick 落地，不能
             # 让“下次使用”永远躺在字段里。
@@ -1874,6 +1932,24 @@ class Scheduler:
                     and not self.has_active_pins):
                 await self._autostart()
                 return
+            # 容器在跑但引擎子进程已死（OOM/kill）：wrapper 不退，/props 503，
+            # 光靠“容器运行中”会让请求路径永远报“正在推理”而拒绝拆模型。
+            # 连续确认后自行重启容器；加载中的 loading=true 不会命中。
+            if self._llama_engine_dead():
+                now = time.monotonic()
+                if self._llama_dead_since is None:
+                    self._llama_dead_since = now
+                    self.lease.log(
+                        "llama_dead",
+                        "检测到引擎子进程已退出但容器仍在运行"
+                        "（loaded=false, loading=false, /props 503）")
+                elif (now - self._llama_dead_since >= LLAMA_DEAD_RECOVER_SEC
+                      and now >= self._llama_dead_cooldown_until
+                      and not self.has_active_pins):
+                    await self._recover_dead_llama()
+                    return
+            elif self._llama_dead_since is not None:
+                self._llama_dead_since = None
             # Comfy 有活且 llama 忙闲已知且空闲 → 借卡；有 LLM pin 不拆模型。
             if (comfy and comfy.busy and llama and llama.idle_and_known
                     and not self.has_active_pins):

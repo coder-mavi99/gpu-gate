@@ -33,6 +33,12 @@ class LlamaStatus:
     slots_available: bool | None = None
     # 忙闲探测是否成功。探测失败/端点禁用/指标缺失时不能把"看起来不忙"当成空闲。
     busy_known: bool = False
+    # /health 200 的原始 loaded/loading 字段（Basalt 才有；llama.cpp 没有这两个键时保持 None）。
+    # 用来区分「还在加载」和「引擎进程已死但 HTTP wrapper 还在」：后者 loaded=false 且
+    # loading=false，/props 同时 503。
+    health_loaded: bool | None = None
+    health_loading: bool | None = None
+    props_ok: bool = False
     alias: str = ""
     error: str = ""
     checked_at: float = 0.0
@@ -52,6 +58,9 @@ class LlamaStatus:
             "busy_known": self.busy_known,
             "slots_available": self.slots_available,
             "sleeping": self.sleeping,
+            "health_loaded": self.health_loaded,
+            "health_loading": self.health_loading,
+            "props_ok": self.props_ok,
             "alias": self.alias,
             "error": self.error,
             "age_sec": round(time.monotonic() - self.checked_at, 1) if self.checked_at else None,
@@ -101,8 +110,18 @@ class LlamaBackend:
             st.reachable = True
             if resp.status_code == 503:
                 st.loading = True
+                st.health_loading = True
             elif resp.status_code == 200:
                 st.healthy = True
+                try:
+                    h = resp.json()
+                except (ValueError, TypeError):
+                    h = None
+                if isinstance(h, dict):
+                    if isinstance(h.get("loaded"), bool):
+                        st.health_loaded = h["loaded"]
+                    if isinstance(h.get("loading"), bool):
+                        st.health_loading = h["loading"]
                 if self._health_says_loading(resp):
                     st.healthy = False
                     st.loading = True
@@ -117,6 +136,7 @@ class LlamaBackend:
             resp = await client.get(f"{self.base}/props", timeout=self.timeout)
             if resp.status_code == 200:
                 props = resp.json()
+                st.props_ok = True
                 st.sleeping = bool(props.get("is_sleeping", False))
                 mi = props.get("model_info") or {}
                 st.alias = (
