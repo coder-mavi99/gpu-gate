@@ -195,7 +195,10 @@ class LlamaBackend:
                 token = value.strip().lower()
                 if token in ("idle", "unloaded", "sleeping", "ready"):
                     evidence.append(("idle", f"state={value!r}"))
-                elif token in ("processing", "busy", "running", "loading"):
+                elif token in ("processing", "busy", "running", "loading",
+                               "prefill", "decoding", "preempted"):
+                    # Basalt 的 /slots 用 prefill/decoding/preempted 表示忙；
+                    # preempted 是请求的 KV 暂存 RAM 等待空间，仍不能拆模型。
                     evidence.append(("busy", f"state={value!r}"))
                 else:
                     return "unknown", f"state 枚举未知: {value!r}"
